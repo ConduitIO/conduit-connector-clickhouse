@@ -16,6 +16,7 @@ package iterator
 
 import (
 	"context"
+	"errors"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -200,7 +201,11 @@ func (iter *Iterator) Stop() error {
 	var err error
 
 	if iter.rows != nil {
-		err = iter.rows.Close()
+		// Closing a result set whose context was cancelled reports the
+		// cancellation: that is how the source is stopped, not a failure.
+		if cerr := iter.rows.Close(); !errors.Is(cerr, context.Canceled) {
+			err = cerr
+		}
 	}
 
 	if iter.db != nil {
