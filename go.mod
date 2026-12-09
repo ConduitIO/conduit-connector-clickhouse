@@ -10,8 +10,10 @@ require (
 	github.com/huandu/go-sqlbuilder v1.37.0
 	github.com/jmoiron/sqlx v1.4.0
 	github.com/matryer/is v1.4.1
+	github.com/shopspring/decimal v1.4.0
 	go.uber.org/mock v0.6.0
 	go.uber.org/multierr v1.11.0
+	pgregory.net/rapid v1.3.0
 )
 
 require (
@@ -58,7 +60,6 @@ require (
 	github.com/samber/slog-common v0.21.0 // indirect
 	github.com/samber/slog-zerolog/v2 v2.9.2 // indirect
 	github.com/segmentio/asm v1.2.1 // indirect
-	github.com/shopspring/decimal v1.4.0 // indirect
 	github.com/spf13/cast v1.7.0 // indirect
 	github.com/twmb/franz-go/pkg/sr v1.8.0 // indirect
 	github.com/twmb/go-cache v1.4.0 // indirect

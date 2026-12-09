@@ -26,19 +26,39 @@ import (
 	"github.com/jmoiron/sqlx"
 )
 
-// Engine returns the table engine name (`system.tables.engine`, for example
-// `MergeTree` or `ReplicatedReplacingMergeTree`). database is the database
-// named in the connection URL; when it is empty the session's current
-// database is used. A table that does not exist, or that the user cannot see,
-// is a codes.TableNotFound error.
-func Engine(ctx context.Context, db *sqlx.DB, database, table string) (string, error) {
-	const query = "SELECT engine FROM system.tables WHERE database = if(? = '', currentDatabase(), ?) AND name = ?"
+// Info is what system.tables says about a table.
+type Info struct {
+	// Engine is the engine name, for example `MergeTree` or
+	// `ReplicatedReplacingMergeTree`.
+	Engine string
+	// EngineFull is the engine with its arguments and clauses, for example
+	// `ReplacingMergeTree(version, is_deleted) ORDER BY id`.
+	EngineFull string
+}
 
-	var engine string
+// Column is a row of system.columns.
+type Column struct {
+	Name string
+	// Type is the type as ClickHouse prints it, for example `Nullable(String)`.
+	Type string
+	// DefaultKind is DEFAULT, MATERIALIZED, ALIAS or "" when the column has
+	// no default expression.
+	DefaultKind string
+}
 
-	err := db.QueryRowxContext(ctx, query, database, database, table).Scan(&engine)
+const databaseIs = "database = if(? = '', currentDatabase(), ?)"
+
+// Describe returns the engine of the table. database is the database named
+// in the connection URL; when it is empty the session's current database is
+// used. A table that does not exist, or that the user cannot see, is a
+// codes.TableNotFound error.
+func Describe(ctx context.Context, db *sqlx.DB, database, table string) (Info, error) {
+	var info Info
+
+	err := db.QueryRowxContext(ctx, "SELECT engine, engine_full FROM system.tables WHERE "+databaseIs+" AND name = ?",
+		database, database, table).Scan(&info.Engine, &info.EngineFull)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", &codes.Error{
+		return Info{}, &codes.Error{
 			Code:  codes.TableNotFound,
 			Param: "table",
 			Msg:   fmt.Sprintf("table %q does not exist in database %q, or the user cannot see it", table, database),
@@ -48,8 +68,43 @@ func Engine(ctx context.Context, db *sqlx.DB, database, table string) (string, e
 	}
 
 	if err != nil {
-		return "", fmt.Errorf("select table engine: %w", err)
+		return Info{}, fmt.Errorf("select table engine: %w", err)
 	}
 
-	return engine, nil
+	return info, nil
+}
+
+// Engine returns the engine name of the table; see Describe.
+func Engine(ctx context.Context, db *sqlx.DB, database, table string) (string, error) {
+	info, err := Describe(ctx, db, database, table)
+
+	return info.Engine, err
+}
+
+// Columns returns the columns of the table in table order.
+func Columns(ctx context.Context, db *sqlx.DB, database, table string) ([]Column, error) {
+	rows, err := db.QueryxContext(ctx,
+		"SELECT name, type, default_kind FROM system.columns WHERE "+databaseIs+" AND table = ? ORDER BY position",
+		database, database, table)
+	if err != nil {
+		return nil, fmt.Errorf("select columns: %w", err)
+	}
+	defer rows.Close()
+
+	var cols []Column
+
+	for rows.Next() {
+		var c Column
+		if err := rows.Scan(&c.Name, &c.Type, &c.DefaultKind); err != nil {
+			return nil, fmt.Errorf("scan column: %w", err)
+		}
+
+		cols = append(cols, c)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read columns: %w", err)
+	}
+
+	return cols, nil
 }

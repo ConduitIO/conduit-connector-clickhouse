@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:generate mockgen -destination mock/destination.go -package mock . Writer
-
 package destination
 
 import (
@@ -21,7 +19,6 @@ import (
 	"fmt"
 
 	"github.com/conduitio-labs/conduit-connector-clickhouse/destination/writer"
-	"github.com/conduitio-labs/conduit-connector-clickhouse/internal/tableinfo"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/jmoiron/sqlx"
@@ -30,46 +27,13 @@ import (
 // driverName is a database driver name.
 const driverName = "clickhouse"
 
-type engineName string
-
-const (
-	mergeTree                    engineName = "MergeTree"
-	replacingMergeTree           engineName = "ReplacingMergeTree"
-	summingMergeTree             engineName = "SummingMergeTree"
-	aggregatingMergeTree         engineName = "AggregatingMergeTree"
-	collapsingMergeTree          engineName = "CollapsingMergeTree"
-	versionedCollapsingMergeTree engineName = "VersionedCollapsingMergeTree"
-	graphiteMergeTree            engineName = "GraphiteMergeTree"
-	distributed                  engineName = "Distributed"
-	merge                        engineName = "Merge"
-)
-
-var engines = map[engineName]struct{}{
-	mergeTree:                    {},
-	replacingMergeTree:           {},
-	summingMergeTree:             {},
-	aggregatingMergeTree:         {},
-	collapsingMergeTree:          {},
-	versionedCollapsingMergeTree: {},
-	graphiteMergeTree:            {},
-	distributed:                  {},
-	merge:                        {},
-}
-
-// Writer defines a writer interface needed for the Destination.
-type Writer interface {
-	Insert(context.Context, opencdc.Record) error
-	Update(context.Context, opencdc.Record) error
-	Delete(context.Context, opencdc.Record) error
-}
-
 // Destination is a Clickhouse destination plugin.
 type Destination struct {
 	sdk.UnimplementedDestination
 
 	config Config
 	db     *sqlx.DB
-	writer Writer
+	writer *writer.Writer
 }
 
 // NewDestination initialises a new Destination.
@@ -82,7 +46,7 @@ func (d *Destination) Config() sdk.DestinationConfig {
 	return &d.config
 }
 
-// Open initializes a publisher client.
+// Open connects to ClickHouse and checks the table against the configuration.
 func (d *Destination) Open(ctx context.Context) (err error) {
 	sdk.Logger(ctx).Info().Msg("Opening a ClickHouse Destination...")
 
@@ -93,46 +57,37 @@ func (d *Destination) Open(ctx context.Context) (err error) {
 
 	d.db = db
 
-	supportsMutations, err := d.checkSupportMutations(ctx)
+	database, err := d.config.Database(ctx)
 	if err != nil {
-		return fmt.Errorf("check table engine: %w", err)
+		return err
 	}
 
 	d.writer, err = writer.NewWriter(ctx, writer.Params{
-		DB:                db,
-		Table:             d.config.Table,
-		KeyColumns:        d.config.KeyColumns,
-		SupportsMutations: supportsMutations,
+		DB:              db,
+		Database:        database,
+		Table:           d.config.Table,
+		KeyColumns:      d.config.KeyColumns,
+		Mode:            writer.Mode(d.config.WriteMode),
+		VersionColumn:   d.config.VersionColumn,
+		VersionFrom:     d.config.VersionFrom,
+		DeletedColumn:   d.config.DeletedColumn,
+		AllowedTables:   d.config.TablesAllowed,
+		MutationTimeout: d.config.MutationTimeout,
+		UseDefaults:     d.config.UseDefaults,
 	})
 	if err != nil {
-		return fmt.Errorf("new writer: %w", err)
+		return err
 	}
+
+	sdk.Logger(ctx).Info().Str("write.mode", string(d.writer.Mode())).Msg("ClickHouse Destination is open")
 
 	return nil
 }
 
-// Write writes records into a Destination.
+// Write writes records into ClickHouse and returns how many records, from
+// the start of the batch, are durably handled.
 func (d *Destination) Write(ctx context.Context, records []opencdc.Record) (int, error) {
-	for i := range records {
-		sdk.Logger(ctx).Debug().Bytes("record", records[i].Bytes()).
-			Msg("Writing a record into ClickHouse Destination...")
-
-		err := sdk.Util.Destination.Route(ctx, records[i],
-			d.writer.Insert,
-			d.writer.Update,
-			d.writer.Delete,
-			d.writer.Insert,
-		)
-		if err != nil {
-			if records[i].Key != nil {
-				return i, fmt.Errorf("key %s: %w", string(records[i].Key.Bytes()), err)
-			}
-
-			return i, fmt.Errorf("record with no key: %w", err)
-		}
-	}
-
-	return len(records), nil
+	return d.writer.Write(ctx, records)
 }
 
 // Teardown gracefully closes connections.
@@ -144,21 +99,4 @@ func (d *Destination) Teardown(ctx context.Context) error {
 	}
 
 	return nil
-}
-
-// checkSupportMutations checks that the table engine supports update or delete operations.
-func (d *Destination) checkSupportMutations(ctx context.Context) (bool, error) {
-	database, err := d.config.Database(ctx)
-	if err != nil {
-		return false, err
-	}
-
-	engine, err := tableinfo.Engine(ctx, d.db, database, d.config.Table)
-	if err != nil {
-		return false, err
-	}
-
-	_, supportsMutations := engines[engineName(engine)]
-
-	return supportsMutations, nil
 }

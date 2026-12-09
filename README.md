@@ -79,32 +79,104 @@ value of the `orderingColumn` field as the `keyColumns` value.
 
 ## Destination
 
-The ClickHouse Destination allows you to move data from any Conduit Source to a ClickHouse table. It takes
-a `opencdc.Record` and parses it into a valid SQL
-query. [Log family engines](https://clickhouse.com/docs/en/engines/table-engines/#log) do not support data changes, so
-in case of `OperationUpdate` or `OperationDelete` operations they will return the next
-error: `Table engine {{table_engine}} doesn't support mutations.`
+The ClickHouse Destination writes `opencdc.Record`s to a ClickHouse table. What it does with a record depends on
+`write.mode`.
+
+| `write.mode` | create, snapshot | update, delete | A record redelivered after a crash |
+|---|---|---|---|
+| `plain` | one batched `INSERT` per run of records | refused: `CLICKHOUSE_ENGINE_UNSUPPORTED_OP`, nothing is acknowledged | inserted again: a `MergeTree` table can hold duplicates |
+| `mutation` | as `plain` | `ALTER TABLE ... UPDATE/DELETE ... SETTINGS mutations_sync = 2`: the record is acknowledged after the mutation is applied | same state (a mutation by key is idempotent) |
+| `versioned` | an insert with the version | an insert with the version, and `is_deleted = 1` for a delete | same version, collapsed at merge |
+| `auto` (default) | `versioned` for a `ReplacingMergeTree` table when `version.column` is set, otherwise `plain` | | |
+
+`mutation` mode is for low-rate corrections: ClickHouse mutations rewrite data parts, and the documentation calls them
+"a heavy operation not designed for frequent use". Use `versioned` with a `ReplacingMergeTree(version, is_deleted)`
+table for change streams, and read it with `FINAL`.
+
+**Ordering within a key is preserved.** A run of consecutive creates is sent as one `INSERT` block. That block is sent
+and awaited before the next update or delete is issued, and a mutation is awaited before the next run starts, so the
+records of one key reach ClickHouse in arrival order whatever the batching.
+
+**`versioned` mode and the version.** The version is not the wall clock and not `opencdc.readAt` (the SDK stamps it
+again every time a record is read). It is a value the source provides, monotonic per key and identical every time the
+same change is read, such as a row version or a log sequence number: `version.from: payload:<column>` reads a payload
+field, `version.from: metadata:<key>` a metadata value. It is converted to the type of `version.column` exactly
+(a `UInt64` is never routed through a float). A record without it is refused with `CLICKHOUSE_VERSION_UNDEFINED`. A
+re-snapshot after a restart carries versions at or below the stored rows, so it cannot overwrite newer rows. Check
+that your source writes such a value: Kafka offsets are per partition and are not an order across partitions.
+An upsert must carry every column that has no `DEFAULT`; otherwise it would reset that column when it replaces the
+previous version (`CLICKHOUSE_SCHEMA_DRIFT`).
+
+### Values (invariant 6)
+
+Every value is stored exactly or the write fails with a coded error; nothing is rounded, truncated or coerced:
+
+* Integers and decimals are read from the record without going through `float64` (`Int64`/`UInt64` above 2^53,
+  `Decimal(P, S)`). A value outside the column's range, an integer column given `1.5`, or a decimal with more
+  fractional digits than the scale is `CLICKHOUSE_VALUE_UNSUPPORTED`.
+* `DateTime64(n)` keeps its fractional digits; more digits than `n`, or fractions in a `DateTime`, are refused. A time
+  string carries its own offset, so `2024-01-01T10:00:00+05:00` is stored as `05:00:00` UTC. Times without an offset are
+  read as UTC. A number is accepted as unix seconds for `DateTime` only.
+* A string into a number column (or the reverse) is refused, not converted.
+* A null for a column that is not `Nullable` is `CLICKHOUSE_NULL_VIOLATION`; the driver would store the type's zero.
+* A field that is not a column is `CLICKHOUSE_SCHEMA_DRIFT` (the table is described again once first, so a column added
+  while running is picked up). The connector never adds, renames or drops columns.
+* `Array(T)`, `Map(K, V)` and `Nullable(T)` of the types above are supported. Other column types (`Tuple`, `JSON`,
+  `Nested`, ...) are refused with `CLICKHOUSE_VALUE_UNSUPPORTED`.
+
+* A time outside the column's range is refused, not wrapped (`Date` 1970-01-01 to 2149-06-06, `DateTime` to 2106-02-07,
+  `Date32` and `DateTime64` 1900-01-01 to 2299-12-31).
+* A record that leaves out a column is `CLICKHOUSE_COLUMN_MISSING`: ClickHouse would store `0`, `''` or 1970-01-01. A
+  `Nullable` column with no value is `NULL`. A column with a `DEFAULT` is refused too, unless `columns.useDefaults: true`
+  leaves it out of the insert so the server applies the default.
+* In `mutation` mode an `update` for a key with no row is `CLICKHOUSE_ROW_NOT_FOUND` (an `ALTER TABLE ... UPDATE`
+  reports no affected rows and would store nothing). A `delete` of a missing key is fine (a redelivered delete).
+
+### Table engines
+
+The destination opens only tables whose engine stores what the server acknowledged: the `MergeTree` family (Replicated and
+Shared included) and the `Log` family. `Null` (drops rows), `Memory`, `Buffer`, `Set` and `Join` (memory), `Distributed`
+(forwards to shards; a dead shard acknowledged and stored nothing in a reviewer's run), views and the external engines
+(`URL`, `File`, `S3`, `Kafka`, ...) are refused at Open with `CLICKHOUSE_ENGINE_UNSUPPORTED_OP`, for `table` and for every
+table in `tables.allowed`. Write to the `MergeTree` table behind them.
 
 ### Table Name
 
-If a record contains a `clickhouse.table` property in its metadata, it will work with this table, otherwise, it will
-fall back to use the table configured in the connector. Thus, a Destination can support multiple tables in a single
-connector, as long as the user has proper access to those tables.
+If a record contains a `clickhouse.table` property in its metadata, it is written to that table only when the table is
+the configured one or is listed in `tables.allowed`; any other name is `CLICKHOUSE_TABLE_NOT_ALLOWED`, because the column
+types the connector loaded belong to the configured table. Column types are loaded per table.
 
 ### Configuration Options
 
-| name                 | description                                                                        | required | example                                        |
-|----------------------|------------------------------------------------------------------------------------|----------|------------------------------------------------|
-| `url`                | [DSN](https://github.com/ClickHouse/clickhouse-go#dsn) to connect to the database. | **true** | `http://username:password@host1:8123/database` |
-| `table`              | Name of the table that the connector should write to.                              | **true** | `table_name`                                   |
-| `keyColumns`         | Comma-separated list of column names for [key handling](#key-handling).            | false    | `id,name`                                      |
-| `sdk.rate.perSecond` | Maximum times the Write function can be called per second (0 means no rate limit). | false    | `200`                                          |
-| `sdk.rate.burst`     | Allow bursts of at most X writes (0 means that bursts are not allowed).            | false    | `10`                                           |
+| name                 | description                                                                                                                                | required | example                                                  |
+|----------------------|--------------------------------------------------------------------------------------------------------------------------------------------|----------|----------------------------------------------------------|
+| `url`                | [DSN](https://github.com/ClickHouse/clickhouse-go#dsn) to connect to the database.                                                         | **true** | `clickhouse://username:password@host1:9000/database`     |
+| `table`              | Name of the table that the connector should write to.                                                                                      | **true** | `table_name`                                             |
+| `keyColumns`         | Comma-separated list of column names used to locate a row when a record has no key (`mutation` mode).                                      | false    | `id,name`                                                |
+| `write.mode`         | `auto` (default), `plain`, `mutation` or `versioned`. See above.                                                                           | false    | `versioned`                                              |
+| `version.column`     | The version column of the `ReplacingMergeTree` table (first engine argument). Checked against the engine at Open.                          | versioned | `version`                                               |
+| `version.from`       | Where a record's version comes from: `payload:<column>` or `metadata:<key>`.                                                               | versioned | `payload:version`                                       |
+| `deleted.column`     | The `is_deleted` column (second engine argument). Needed to write delete records in `versioned` mode.                                      | false    | `is_deleted`                                             |
+| `tables.allowed`     | Tables, besides `table`, that the `clickhouse.table` metadata may name.                                                                    | false    | `other_table`                                            |
+| `mutation.timeout`   | Longest wait for one mutation in `mutation` mode. Past it the record is not acknowledged (`CLICKHOUSE_MUTATION_NOT_APPLIED`). Default 5m.  | false    | `5m`                                                     |
 
 #### Key Handling
 
-If the `opencdc.Record.Key` is empty, it is formed from `opencdc.Record.Payload` data by the comma-separated `keyColumns` list
-of keys (for update operations only).
+If the `opencdc.Record.Key` is empty, it is formed from `opencdc.Record.Payload` data by the comma-separated `keyColumns`
+list of keys (for update operations only). A null key value is refused: a mutation on it would match no row.
+
+### Error codes
+
+`CLICKHOUSE_TABLE_NOT_FOUND`, `CLICKHOUSE_ENGINE_UNSUPPORTED_OP`, `CLICKHOUSE_VERSION_UNDEFINED`,
+`CLICKHOUSE_VALUE_UNSUPPORTED`, `CLICKHOUSE_NULL_VIOLATION`, `CLICKHOUSE_SCHEMA_DRIFT`, `CLICKHOUSE_TABLE_NOT_ALLOWED`,
+`CLICKHOUSE_MUTATION_NOT_APPLIED`, `CLICKHOUSE_CONFIG_INVALID`, `CLICKHOUSE_COLUMN_MISSING`, `CLICKHOUSE_ROW_NOT_FOUND`. Each error names the parameter it concerns and a fix.
+
+### Upgrading from earlier versions
+
+Before this version `update` and `delete` records on a table whose engine could not take them were logged and
+acknowledged, and on `MergeTree` tables the mutation was asynchronous. Now `write.mode` defaults to `auto`: `plain` for
+a table without `version.column`, which refuses update and delete records. To keep applying them on a `MergeTree`
+table set `write.mode: mutation`; to resolve changes by version use `versioned`.
 
 ## Known limitations
 
