@@ -26,7 +26,9 @@ lint:
 
 .PHONY: generate
 generate:
-	go generate ./...
+	# -mod=mod: specgen builds a program inside this module and needs go.sum entries
+	# (gopkg.in/yaml.v3) that go mod tidy does not keep; a read-only go.sum fails there.
+	GOFLAGS=-mod=mod go generate ./...
 
 .PHONY: install-tools
 install-tools:
