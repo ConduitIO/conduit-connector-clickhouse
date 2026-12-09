@@ -1,4 +1,4 @@
-// Copyright © 2023 Meroxa, Inc. & Yalantis
+// Copyright © 2026 Meroxa, Inc. & Yalantis
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,11 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package config
+package destination
 
-//go:generate paramgen -output=paramgen_dest.go DestinationConfig
+import (
+	"context"
+	"errors"
 
-// DestinationConfig is a destination configuration needed to connect to ClickHouse database.
-type DestinationConfig struct {
-	Config
+	"github.com/conduitio-labs/conduit-connector-clickhouse/config"
+	sdk "github.com/conduitio/conduit-connector-sdk"
+)
+
+// Config is the destination configuration.
+type Config struct {
+	sdk.DefaultDestinationMiddleware
+	config.Config
+}
+
+// Validate is called by the SDK after the configuration is decoded.
+func (c *Config) Validate(ctx context.Context) error {
+	return errors.Join(c.DefaultDestinationMiddleware.Validate(ctx), c.Config.Validate())
 }

@@ -19,19 +19,17 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/conduitio-labs/conduit-connector-clickhouse/codes"
 	"github.com/conduitio-labs/conduit-connector-clickhouse/config"
+	"github.com/conduitio-labs/conduit-connector-clickhouse/test"
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/jmoiron/sqlx"
 	"github.com/matryer/is"
 )
-
-// envNameURL is a ClickHouse url environment name.
-const envNameURL = "CLICKHOUSE_URL"
 
 func TestDestination_Write_successCheckEngines(t *testing.T) {
 	var (
@@ -105,27 +103,8 @@ func TestDestination_Write_successCheckEngines(t *testing.T) {
 		) ENGINE VersionedCollapsingMergeTree(Sign, Version) PRIMARY KEY Int32Type;`,
 			supportMutations: true,
 		},
-		// to run this test case add to the clickhouse server config next lines:
-		// <graphite_rollup>
-		//   <path_column_name>Path</path_column_name>
-		//   <time_column_name>Time</time_column_name>
-		//   <value_column_name>Value</value_column_name>
-		//   <version_column_name>Version</version_column_name>
-		// </graphite_rollup>
-		{
-			name:  "graphite_merge_tree",
-			table: fmt.Sprintf("%s_GraphiteMergeTree", cfg[config.Table]),
-			createQuery: `CREATE TABLE %s
-		(
-			Int32Type	Int32,
-			StringType	String,
-			Path		String,
-			Time		DateTime,
-			Value		Int64,
-			Version		Int32
-		) ENGINE GraphiteMergeTree('graphite_rollup') PRIMARY KEY Int32Type;`,
-			supportMutations: true,
-		},
+		// GraphiteMergeTree is not exercised: it needs a graphite_rollup element
+		// in the server configuration, which the compose and CI servers do not have.
 		{
 			name:  "tiny_log",
 			table: fmt.Sprintf("%s_TinyLog", cfg[config.Table]),
@@ -186,7 +165,7 @@ func TestDestination_Write_successCheckEngines(t *testing.T) {
 
 			dest := NewDestination()
 
-			err = dest.Configure(cctx, cfg)
+			err = test.ConfigureDestination(cctx, dest, cfg)
 			is.NoErr(err)
 
 			err = dest.Open(cctx)
@@ -288,7 +267,7 @@ func TestDestination_Write_successKeyColumns(t *testing.T) {
 
 	dest := NewDestination()
 
-	err = dest.Configure(ctx, cfg)
+	err = test.ConfigureDestination(ctx, dest, cfg)
 	is.NoErr(err)
 
 	err = dest.Open(ctx)
@@ -367,7 +346,7 @@ func TestDestination_Write_failedWrongKeyColumnsField(t *testing.T) {
 
 	dest := NewDestination()
 
-	err = dest.Configure(ctx, cfg)
+	err = test.ConfigureDestination(ctx, dest, cfg)
 	is.NoErr(err)
 
 	err = dest.Open(ctx)
@@ -415,7 +394,7 @@ func TestDestination_Write_failedWrongPayloadKey(t *testing.T) {
 
 	dest := NewDestination()
 
-	err = dest.Configure(ctx, cfg)
+	err = test.ConfigureDestination(ctx, dest, cfg)
 	is.NoErr(err)
 
 	err = dest.Open(ctx)
@@ -439,12 +418,7 @@ func TestDestination_Write_failedWrongPayloadKey(t *testing.T) {
 }
 
 func prepareConfig(t *testing.T) map[string]string {
-	url := os.Getenv(envNameURL)
-	if url == "" {
-		t.Skipf("%s env var must be set", envNameURL)
-
-		return nil
-	}
+	url := test.URL(t)
 
 	return map[string]string{
 		config.URL:   url,
@@ -512,7 +486,23 @@ func getStringFieldByIntField(db *sqlx.DB, table string, id int) (string, error)
 // generates a random string of length n.
 func randString(n int) string {
 	b := make([]byte, n)
-	rand.Read(b) //nolint:errcheck // does not actually fail
+	rand.Read(b)
 
 	return hex.EncodeToString(b)
+}
+
+func TestDestination_Open_tableDoesNotExist(t *testing.T) {
+	is := is.New(t)
+
+	cfg := prepareConfig(t)
+	ctx := context.Background()
+
+	dest := NewDestination()
+
+	is.NoErr(test.ConfigureDestination(ctx, dest, cfg))
+
+	err := dest.Open(ctx)
+	is.Equal(codes.Of(err), codes.TableNotFound)
+
+	is.NoErr(dest.Teardown(ctx))
 }

@@ -20,10 +20,8 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/ClickHouse/clickhouse-go/v2"
-	cconfig "github.com/conduitio-labs/conduit-connector-clickhouse/config"
 	"github.com/conduitio-labs/conduit-connector-clickhouse/destination/writer"
-	"github.com/conduitio/conduit-commons/config"
+	"github.com/conduitio-labs/conduit-connector-clickhouse/internal/tableinfo"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/jmoiron/sqlx"
@@ -69,33 +67,19 @@ type Writer interface {
 type Destination struct {
 	sdk.UnimplementedDestination
 
-	config cconfig.DestinationConfig
+	config Config
 	db     *sqlx.DB
 	writer Writer
 }
 
 // NewDestination initialises a new Destination.
 func NewDestination() sdk.Destination {
-	return sdk.DestinationWithMiddleware(&Destination{}, sdk.DefaultDestinationMiddleware()...)
+	return sdk.DestinationWithMiddleware(&Destination{})
 }
 
-// Parameters returns a map of named Parameters that describe how to configure the SourceConfig.
-func (d *Destination) Parameters() config.Parameters {
-	return d.config.Parameters()
-}
-
-// Configure parses and stores configurations, returns an error in case of invalid configuration.
-func (d *Destination) Configure(ctx context.Context, cfg config.Config) error {
-	sdk.Logger(ctx).Info().Msg("Configuring ClickHouse DestinationConfig...")
-
-	var destConfig cconfig.DestinationConfig
-	err := sdk.Util.ParseConfig(ctx, cfg, &destConfig, NewDestination().Parameters())
-	if err != nil {
-		return err
-	}
-	d.config = destConfig
-
-	return nil
+// Config returns the destination configuration the SDK decodes into.
+func (d *Destination) Config() sdk.DestinationConfig {
+	return &d.config
 }
 
 // Open initializes a publisher client.
@@ -111,7 +95,7 @@ func (d *Destination) Open(ctx context.Context) (err error) {
 
 	supportsMutations, err := d.checkSupportMutations(ctx)
 	if err != nil {
-		return fmt.Errorf("support mutations: %w", err)
+		return fmt.Errorf("check table engine: %w", err)
 	}
 
 	d.writer, err = writer.NewWriter(ctx, writer.Params{
@@ -164,21 +148,14 @@ func (d *Destination) Teardown(ctx context.Context) error {
 
 // checkSupportMutations checks that the table engine supports update or delete operations.
 func (d *Destination) checkSupportMutations(ctx context.Context) (bool, error) {
-	options, err := clickhouse.ParseDSN(d.config.URL)
+	database, err := d.config.Database(ctx)
 	if err != nil {
-		return false, fmt.Errorf("parse dsn: %w", err)
+		return false, err
 	}
 
-	row := d.db.QueryRowxContext(ctx, "SELECT engine FROM system.tables WHERE database=? and name=?;",
-		options.Auth.Database, d.config.Table)
+	engine, err := tableinfo.Engine(ctx, d.db, database, d.config.Table)
 	if err != nil {
-		return false, fmt.Errorf("select table engine: %w", err)
-	}
-
-	engine := ""
-	err = row.Scan(&engine)
-	if err != nil {
-		return false, fmt.Errorf("scan table engine: %w", err)
+		return false, err
 	}
 
 	_, supportsMutations := engines[engineName(engine)]

@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/conduitio-labs/conduit-connector-clickhouse/source/mock"
 	"github.com/conduitio/conduit-commons/opencdc"
@@ -122,4 +123,56 @@ func TestSource_Teardown_fail(t *testing.T) {
 
 	err := s.Teardown(context.Background())
 	is.Equal(err.Error(), "stop iterator: some error")
+}
+
+// racyIterator reads and writes shared state in HasNext and Stop, so the race
+// detector reports any overlap of the two.
+type racyIterator struct{ state int }
+
+func (r *racyIterator) HasNext(context.Context) (bool, error) {
+	r.state++
+	time.Sleep(50 * time.Microsecond)
+
+	return false, nil
+}
+
+func (r *racyIterator) Next(context.Context) (opencdc.Record, error) {
+	return opencdc.Record{}, nil
+}
+
+func (r *racyIterator) Stop() error {
+	r.state = -1
+
+	return nil
+}
+
+// TestTeardownRacesRead: SDK v0.18.1 does not wait for its read goroutine
+// before it calls Teardown, so Read and Teardown overlap. Teardown must not
+// stop the iterator under a Read in progress. Run with -race.
+func TestTeardownRacesRead(t *testing.T) {
+	for range 200 {
+		s := &Source{iterator: &racyIterator{}}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+
+			for range 50 {
+				_, _ = s.Read(context.Background())
+			}
+		}()
+
+		if err := s.Teardown(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		<-done
+	}
+}
+
+func TestRead_NotOpen(t *testing.T) {
+	is := is.New(t)
+
+	_, err := (&Source{}).Read(context.Background())
+	is.True(errors.Is(err, errNotOpen))
 }
