@@ -99,12 +99,13 @@ func prepareConfig(t *testing.T) map[string]string {
 	url := test.URL(t)
 
 	return map[string]string{
-		config.URL:            url,
-		config.Table:          fmt.Sprintf("CONDUIT_TEST_%s", randString(6)),
-		config.KeyColumns:     "Int32Type",
-		config.OrderingColumn: "Int32Type",
-		config.Snapshot:       "true",
-		config.BatchSize:      "1000",
+		config.URL:               url,
+		config.Table:             fmt.Sprintf("CONDUIT_TEST_%s", randString(6)),
+		config.KeyColumns:        "Int32Type",
+		config.OrderingColumn:    "Int32Type",
+		config.OrderingGuarantee: "insert-monotonic",
+		config.Snapshot:          "true",
+		config.BatchSize:         "1000",
 	}
 }
 

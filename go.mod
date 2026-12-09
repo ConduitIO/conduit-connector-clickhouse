@@ -7,7 +7,6 @@ require (
 	github.com/conduitio/conduit-commons v0.12.1
 	github.com/conduitio/conduit-connector-sdk v0.18.1
 	github.com/google/uuid v1.6.0
-	github.com/huandu/go-sqlbuilder v1.37.0
 	github.com/jmoiron/sqlx v1.4.0
 	github.com/matryer/is v1.4.1
 	github.com/shopspring/decimal v1.6.0
@@ -38,7 +37,6 @@ require (
 	github.com/hashicorp/go-hclog v1.6.3 // indirect
 	github.com/hashicorp/go-plugin v1.8.0 // indirect
 	github.com/hashicorp/yamux v0.1.2 // indirect
-	github.com/huandu/go-clone v1.7.3 // indirect
 	github.com/huandu/xstrings v1.5.0 // indirect
 	github.com/iskorotkov/avro/v2 v2.34.0 // indirect
 	github.com/jpillora/backoff v1.1.0 // indirect

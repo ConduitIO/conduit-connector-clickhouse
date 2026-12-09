@@ -56,6 +56,25 @@ const MutationNotApplied = "CLICKHOUSE_MUTATION_NOT_APPLIED"
 // ConfigInvalid: the configuration is inconsistent with the table.
 const ConfigInvalid = "CLICKHOUSE_CONFIG_INVALID"
 
+// SourceOrderingUndeclared: the source needs `ordering.guarantee:
+// insert-monotonic`, the declaration that every new row has an ordering value
+// above every value the source has read.
+const SourceOrderingUndeclared = "CLICKHOUSE_SOURCE_ORDERING_UNDECLARED"
+
+// SourceRewound: every row of the table is below the source's cursor, so the
+// table was truncated, recreated or restored; rows inserted from here on
+// would be skipped.
+const SourceRewound = "CLICKHOUSE_SOURCE_REWOUND"
+
+// PositionMismatch: the table or the configuration no longer matches what the
+// position was written for (a column the row hash covers was dropped or
+// changed type, or orderingColumn or keyColumns changed), so resuming could
+// skip or repeat rows.
+const PositionMismatch = "CLICKHOUSE_POSITION_MISMATCH"
+
+// PositionUnsupported: the position cannot be read back exactly.
+const PositionUnsupported = "CLICKHOUSE_POSITION_UNSUPPORTED"
+
 // ColumnMissing: a record lacks a column the table needs; ClickHouse would
 // store the type's zero value (0, "", 1970-01-01) in its place.
 const ColumnMissing = "CLICKHOUSE_COLUMN_MISSING"

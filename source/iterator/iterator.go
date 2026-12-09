@@ -12,6 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Package iterator reads a ClickHouse table as an append-only tail.
+//
+// The table is read in (ordering column, key columns) order with a tuple
+// cursor, `WHERE (ordering, keys) > (last ordering, last keys)`, so rows that
+// tie on the ordering value are not skipped at a batch boundary (invariant 3).
+// The cursor is stored in the position with the ClickHouse type of every
+// value, as text, never as a JSON number (invariant 2).
+//
+// What no cursor can do: see /docs/external-state.md. A row inserted with an
+// ordering value at or below a value already read is never read; that is why
+// the source refuses to start without the declaration
+// `ordering.guarantee: insert-monotonic`.
 package iterator
 
 import (
@@ -19,13 +31,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/conduitio-labs/conduit-connector-clickhouse/codes"
 	"github.com/conduitio-labs/conduit-connector-clickhouse/internal/tableinfo"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
-	"github.com/huandu/go-sqlbuilder"
 	"github.com/jmoiron/sqlx"
 	"go.uber.org/multierr"
 )
@@ -33,21 +46,16 @@ import (
 // metadataFieldTable is a name of a record metadata field that stores a ClickHouse table name.
 const metadataFieldTable = "clickhouse.table"
 
-// Iterator is an implementation of an iterator for ClickHouse.
-type Iterator struct {
-	db       *sqlx.DB
-	rows     *sqlx.Rows
-	position *Position
+// GuaranteeInsertMonotonic is the only value of ordering.guarantee.
+const GuaranteeInsertMonotonic = "insert-monotonic"
 
-	// table name
-	table string
-	// name of the column that iterator will use for setting key in record
-	keyColumns []string
-	// name of the column that iterator will use for sorting data
-	orderingColumn string
-	// size of batch
-	batchSize int
-}
+const (
+	helperOrdering = "__conduit_ordering"
+	helperKey      = "__conduit_key_"
+	helperHash     = "__conduit_hash"
+
+	defaultRewindCheckInterval = 30 * time.Second
+)
 
 // Params are the settings of the iterator.
 type Params struct {
@@ -57,113 +65,405 @@ type Params struct {
 	OrderingColumn string
 	Snapshot       bool
 	BatchSize      int
+	// Guarantee must be GuaranteeInsertMonotonic.
+	Guarantee string
+	// RewindCheckInterval is how often an empty poll also checks whether the
+	// table went below the cursor: 0 is 30s, negative checks every empty poll.
+	RewindCheckInterval time.Duration
+}
+
+// Iterator is an implementation of an iterator for ClickHouse.
+type Iterator struct {
+	db       *sqlx.DB
+	rows     *sqlx.Rows
+	position *Position
+
+	table          string
+	keyColumns     []string
+	orderingColumn string
+	batchSize      int
+
+	// types are the ClickHouse types of the ordering column and the key
+	// columns, as system.columns prints them.
+	orderingType string
+	keyTypes     []string
+
+	// rowHash is the SQL expression that hashes a row over hashSpec.
+	rowHash  string
+	hashSpec *HashSpec
+
+	// pending is the row HasNext found for Next, with its cursor; skip is how
+	// many leading rows identical to the position's cursor are still to be
+	// skipped after a restart.
+	pending       map[string]any
+	pendingCursor *Cursor
+	skip          int
+
+	rewindEvery time.Duration
+	lastRewind  time.Time
 }
 
 // New creates a new instance of the iterator.
-func New(ctx context.Context, driverName string, pos *Position, config Params) (*Iterator, error) {
-	var err error
+func New(ctx context.Context, driverName string, pos *Position, p Params) (*Iterator, error) {
+	if p.Guarantee != GuaranteeInsertMonotonic {
+		return nil, &codes.Error{
+			Code: codes.SourceOrderingUndeclared, Param: "ordering.guarantee",
+			Msg: fmt.Sprintf("the source needs `ordering.guarantee: %s`; it is %q", GuaranteeInsertMonotonic, p.Guarantee),
+			Fix: "declare that every new row has an ordering value strictly greater than every value this source has " +
+				"read (including after deletes, TTL and truncation). The source cannot verify it: a row inserted at or " +
+				"below the cursor is never read. If your table cannot give the guarantee, do not use this source",
+		}
+	}
 
 	iterator := &Iterator{
 		position:       pos,
-		table:          config.Table,
-		keyColumns:     config.KeyColumns,
-		orderingColumn: config.OrderingColumn,
-		batchSize:      config.BatchSize,
+		table:          p.Table,
+		keyColumns:     p.KeyColumns,
+		orderingColumn: p.OrderingColumn,
+		batchSize:      p.BatchSize,
+		rewindEvery:    p.RewindCheckInterval,
 	}
 
-	iterator.db, err = sqlx.Open(driverName, config.URL)
+	if iterator.rewindEvery == 0 {
+		iterator.rewindEvery = defaultRewindCheckInterval
+	}
+
+	db, err := sqlx.Open(driverName, p.URL)
 	if err != nil {
 		return nil, fmt.Errorf("open db connection: %w", err)
 	}
 
-	options, err := clickhouse.ParseDSN(config.URL)
-	if err != nil {
-		return nil, fmt.Errorf("parse dsn: %w", err)
-	}
+	iterator.db = db
 
-	if _, err = tableinfo.Engine(ctx, iterator.db, options.Auth.Database, config.Table); err != nil {
-		_ = iterator.db.Close()
+	if err := iterator.init(ctx, p); err != nil {
+		_ = db.Close()
 
 		return nil, err
-	}
-
-	if iterator.position.LastProcessedValue == nil {
-		latestSnapshotValue, latestValErr := iterator.latestSnapshotValue(ctx)
-		if latestValErr != nil {
-			return nil, fmt.Errorf("get latest snapshot value: %w", latestValErr)
-		}
-
-		if config.Snapshot {
-			// set the LatestSnapshotValue to specify which record the snapshot iterator will work to
-			iterator.position.LatestSnapshotValue = latestSnapshotValue
-		} else {
-			// set the LastProcessedValue to skip a snapshot of the entire table
-			iterator.position.LastProcessedValue = latestSnapshotValue
-		}
-	}
-
-	err = iterator.populateKeyColumns(ctx, options.Auth.Database)
-	if err != nil {
-		return nil, fmt.Errorf("populate key columns: %w", err)
-	}
-
-	err = iterator.loadRows(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("load rows: %w", err)
 	}
 
 	return iterator, nil
 }
 
+func (iter *Iterator) init(ctx context.Context, p Params) error {
+	options, err := clickhouse.ParseDSN(p.URL)
+	if err != nil {
+		return fmt.Errorf("parse dsn: %w", err)
+	}
+
+	database := options.Auth.Database
+
+	info, err := tableinfo.Describe(ctx, iter.db, database, p.Table)
+	if err != nil {
+		return err
+	}
+
+	cols, err := tableinfo.Columns(ctx, iter.db, database, p.Table)
+	if err != nil {
+		return err
+	}
+
+	types := map[string]string{}
+	current := make([]HashColumn, 0, len(cols))
+
+	for _, c := range cols {
+		types[c.Name] = c.Type
+
+		if c.DefaultKind != "MATERIALIZED" && c.DefaultKind != "ALIAS" { // SELECT * does not return those
+			current = append(current, HashColumn{Name: c.Name, Type: c.Type})
+		}
+	}
+
+	if err := iter.populateKeyColumns(ctx, database); err != nil {
+		return fmt.Errorf("populate key columns: %w", err)
+	}
+
+	if iter.orderingType, err = sortableType(types, iter.orderingColumn, "orderingColumn"); err != nil {
+		return err
+	}
+
+	iter.keyTypes = make([]string, len(iter.keyColumns))
+
+	for i, k := range iter.keyColumns {
+		if iter.keyTypes[i], err = sortableType(types, k, "keyColumns"); err != nil {
+			return err
+		}
+	}
+
+	if lead := strings.TrimSpace(strings.SplitN(info.SortingKey, ",", 2)[0]); lead != iter.orderingColumn {
+		sdk.Logger(ctx).Warn().Str("sorting_key", info.SortingKey).Str("orderingColumn", iter.orderingColumn).
+			Msg("the ordering column is not the leading column of the table's sorting key: every poll sorts the table")
+	}
+
+	if err := iter.useHashSpec(current, types); err != nil {
+		return err
+	}
+
+	return iter.initialPosition(ctx, p.Snapshot)
+}
+
+// useHashSpec fixes the columns the row hash covers: the ones the position
+// was written with, or the table's current ones for a position that has none.
+// A column added to the table later is not part of the hash, so rows keep the
+// hash they had (hashing every column of the moment made every row's hash
+// change on ADD COLUMN, and a restart skipped rows). A hashed column that was
+// dropped or changed type, or an ordering or key column that changed, makes
+// the old hashes meaningless: refuse.
+// guard: hash-spec tests=TestSourceResume_AddColumnWhileStopped|TestSourceExternalState_HashSpecMismatch
+func (iter *Iterator) useHashSpec(current []HashColumn, types map[string]string) error {
+	spec := iter.position.Hash
+
+	switch {
+	case spec == nil && iter.positionHasHash():
+		return &codes.Error{
+			Code: codes.PositionMismatch, Param: paramPosition,
+			Msg: "the position holds a row hash but not the columns it covers",
+			Fix: "reset the pipeline's position",
+		}
+	case spec == nil:
+		spec = &HashSpec{Columns: current, Ordering: iter.orderingColumn, Keys: iter.keyColumns}
+	default:
+		if spec.Ordering != iter.orderingColumn || strings.Join(spec.Keys, "\x00") != strings.Join(iter.keyColumns, "\x00") {
+			return &codes.Error{
+				Code: codes.PositionMismatch, Param: "keyColumns",
+				Msg: fmt.Sprintf("the position was written for orderingColumn %q and keyColumns %v; "+
+					"the configuration now has %q and %v",
+					spec.Ordering, spec.Keys, iter.orderingColumn, iter.keyColumns),
+				Fix: "restore orderingColumn and keyColumns, or reset the pipeline's position",
+			}
+		}
+
+		for _, c := range spec.Columns {
+			if t, ok := types[c.Name]; !ok || t != c.Type {
+				return &codes.Error{
+					Code: codes.PositionMismatch, Param: c.Name,
+					Msg: fmt.Sprintf("column %q (%s when the position was written) is now %q: the row hashes in the position no "+
+						"longer match the rows", c.Name, c.Type, types[c.Name]),
+					Fix: "restore the column, or reset the pipeline's position",
+				}
+			}
+		}
+	}
+
+	names := make([]string, len(spec.Columns))
+	for i, c := range spec.Columns {
+		names[i] = ident(c.Name)
+	}
+
+	iter.hashSpec = spec
+	iter.position.Hash = spec
+	iter.rowHash = "hex(sipHash128(" + strings.Join(names, ", ") + "))"
+
+	return nil
+}
+
+func (iter *Iterator) positionHasHash() bool {
+	p := iter.position
+
+	return (p.Cursor != nil && p.Cursor.Hash != "") || (p.SnapshotEnd != nil && p.SnapshotEnd.Hash != "")
+}
+
+// sortableType returns the type of a column the cursor can compare: it must
+// exist and not be Nullable (a null has no place in the order).
+func sortableType(types map[string]string, column, param string) (string, error) {
+	t, ok := types[column]
+	if !ok {
+		return "", &codes.Error{
+			Code: codes.ConfigInvalid, Param: param,
+			Msg: fmt.Sprintf("column %q does not exist in the table", column),
+			Fix: "fix the column name",
+		}
+	}
+
+	if strings.Contains(t, "Nullable(") {
+		return "", &codes.Error{
+			Code: codes.ConfigInvalid, Param: param,
+			Msg: fmt.Sprintf("column %q has type %s: a Nullable column has no place in the cursor's order", column, t),
+			Fix: "use a column that is not Nullable",
+		}
+	}
+
+	return t, nil
+}
+
+// initialPosition fills in the position of a source that has none, or
+// converts a version 1 position.
+func (iter *Iterator) initialPosition(ctx context.Context, snapshot bool) error {
+	pos := iter.position
+
+	if pos.legacy() {
+		return iter.fromLegacy()
+	}
+
+	if pos.Cursor != nil || pos.SnapshotEnd != nil {
+		return iter.checkCursor(pos.Cursor, pos.SnapshotEnd)
+	}
+
+	end, err := iter.maxCursor(ctx)
+	if err != nil {
+		return fmt.Errorf("get latest cursor: %w", err)
+	}
+
+	if end == nil {
+		return nil // an empty table: read everything that arrives.
+	}
+
+	if snapshot {
+		pos.SnapshotEnd = end
+	} else {
+		pos.Cursor = end
+	}
+
+	return nil
+}
+
+func (iter *Iterator) checkCursor(cs ...*Cursor) error {
+	for _, c := range cs {
+		if c != nil && len(c.Keys) > len(iter.keyColumns) {
+			return &codes.Error{
+				Code: codes.PositionUnsupported, Param: paramPosition,
+				Msg: "the position has more key columns than the source is configured with",
+				Fix: "restore keyColumns to what the position was written with, or reset the position",
+			}
+		}
+	}
+
+	return nil
+}
+
+// fromLegacy converts a version 1 position. Version 1 stored the last
+// ordering value only, and resumed strictly after it, so rows tying with it
+// were skipped. The converted cursor is read inclusively: rows tying with
+// the last value are read again (at-least-once), never skipped.
+func (iter *Iterator) fromLegacy() error {
+	pos := iter.position
+
+	if pos.LastProcessedValue != nil {
+		text, err := legacyText(pos.LastProcessedValue)
+		if err != nil {
+			return err
+		}
+
+		pos.Cursor = &Cursor{Ordering: Typed{Type: iter.orderingType, Value: text}, inclusive: true}
+	}
+
+	if pos.LatestSnapshotValue != nil {
+		text, err := legacyText(pos.LatestSnapshotValue)
+		if err != nil {
+			return err
+		}
+
+		pos.SnapshotEnd = &Cursor{Ordering: Typed{Type: iter.orderingType, Value: text}}
+	}
+
+	pos.LastProcessedValue, pos.LatestSnapshotValue = nil, nil
+
+	return nil
+}
+
 // HasNext returns a bool indicating whether the iterator has the next record to return or not.
 func (iter *Iterator) HasNext(ctx context.Context) (bool, error) {
-	if iter.rows != nil && iter.rows.Next() {
+	if iter.pending != nil {
 		return true, nil
 	}
 
-	if err := iter.loadRows(ctx); err != nil {
-		return false, fmt.Errorf("load rows: %w", err)
-	}
+	for {
+		ok, err := iter.advance()
+		if err != nil {
+			return false, err
+		}
 
-	if iter.rows.Next() {
-		return true, nil
-	}
+		if ok {
+			return true, nil
+		}
 
-	if iter.position.LatestSnapshotValue != nil {
-		// switch to CDC mode
-		iter.position.LastProcessedValue = iter.position.LatestSnapshotValue
-		iter.position.LatestSnapshotValue = nil
-
-		// and load new rows
 		if err := iter.loadRows(ctx); err != nil {
 			return false, fmt.Errorf("load rows: %w", err)
 		}
 
-		return iter.rows.Next(), nil
-	}
+		ok, err = iter.advance()
+		if err != nil || ok {
+			return ok, err
+		}
 
-	return false, nil
+		if iter.position.SnapshotEnd == nil {
+			return false, iter.checkRewound(ctx)
+		}
+
+		// The snapshot is done: continue as a tail from the last row read.
+		// The cursor is already that row; it is unset only when the snapshot
+		// found nothing, and a tail then starts from the beginning.
+		iter.position.SnapshotEnd = nil
+	}
 }
 
-// Next returns the next record.
-func (iter *Iterator) Next(context.Context) (opencdc.Record, error) {
-	row := make(map[string]any)
-	if err := iter.rows.MapScan(row); err != nil {
-		return opencdc.Record{}, fmt.Errorf("scan rows: %w", err)
+// advance moves to the next row of the current result set that is not one of
+// the rows already handed out, and keeps it for Next. A restart re-reads the
+// rows identical to the cursor row (they cannot be told apart from it), and
+// skips as many of them as were handed out before.
+func (iter *Iterator) advance() (bool, error) {
+	for iter.rows != nil && iter.rows.Next() {
+		row := make(map[string]any)
+		if err := iter.rows.MapScan(row); err != nil {
+			return false, fmt.Errorf("scan rows: %w", err)
+		}
+
+		if _, ok := row[iter.orderingColumn]; !ok {
+			return false, fmt.Errorf("ordering column %q not found", iter.orderingColumn)
+		}
+
+		cursor, err := iter.cursorOf(row)
+		if err != nil {
+			return false, err
+		}
+
+		if iter.skip > 0 && cursor.sameRow(iter.position.Cursor) {
+			iter.skip--
+
+			continue
+		}
+
+		iter.skip = 0
+		iter.pending, iter.pendingCursor = row, cursor
+
+		return true, nil
 	}
 
-	if _, ok := row[iter.orderingColumn]; !ok {
-		return opencdc.Record{}, fmt.Errorf("ordering column %q not found", iter.orderingColumn)
+	return false, iter.rowsErr()
+}
+
+func (iter *Iterator) rowsErr() error {
+	if iter.rows == nil {
+		return nil
+	}
+
+	if err := iter.rows.Err(); err != nil {
+		return fmt.Errorf("read rows: %w", err)
+	}
+
+	return nil
+}
+
+// Next returns the next record. HasNext must have returned true.
+func (iter *Iterator) Next(context.Context) (opencdc.Record, error) {
+	row, cursor := iter.pending, iter.pendingCursor
+	if row == nil {
+		return opencdc.Record{}, errors.New("Next called without a row: HasNext returned false")
+	}
+
+	cursor.Seen = 1
+	if prev := iter.position.Cursor; prev != nil && cursor.sameRow(prev) {
+		cursor.Seen = prev.Seen + 1
 	}
 
 	key := make(opencdc.StructuredData)
-	for i := range iter.keyColumns {
-		val, ok := row[iter.keyColumns[i]]
+
+	for _, k := range iter.keyColumns {
+		val, ok := row[k]
 		if !ok {
-			return opencdc.Record{}, fmt.Errorf("key column %q not found", iter.keyColumns[i])
+			return opencdc.Record{}, fmt.Errorf("key column %q not found", k)
 		}
 
-		key[iter.keyColumns[i]] = val
+		key[k] = val
 	}
 
 	rowBytes, err := json.Marshal(row)
@@ -171,29 +471,66 @@ func (iter *Iterator) Next(context.Context) (opencdc.Record, error) {
 		return opencdc.Record{}, fmt.Errorf("marshal row: %w", err)
 	}
 
-	// set a new position into the variable,
-	// to avoid saving position into the struct until we marshal the position
+	// Build the next position in a copy, so the iterator keeps the old one
+	// until the new one marshals.
 	position := *iter.position
-	// set the value from iter.orderingColumn column you chose
-	position.LastProcessedValue = row[iter.orderingColumn]
+	position.Cursor = cursor
 
 	convertedPosition, err := position.marshal()
 	if err != nil {
-		return opencdc.Record{}, fmt.Errorf("convert position :%w", err)
+		return opencdc.Record{}, fmt.Errorf("convert position: %w", err)
 	}
 
 	iter.position = &position
+	iter.pending, iter.pendingCursor = nil, nil
 
-	metadata := opencdc.Metadata{
-		metadataFieldTable: iter.table,
-	}
+	metadata := opencdc.Metadata{metadataFieldTable: iter.table}
 	metadata.SetCreatedAt(time.Now())
 
-	if position.LatestSnapshotValue != nil {
+	if position.SnapshotEnd != nil {
 		return sdk.Util.Source.NewRecordSnapshot(convertedPosition, metadata, key, opencdc.RawData(rowBytes)), nil
 	}
 
 	return sdk.Util.Source.NewRecordCreate(convertedPosition, metadata, key, opencdc.RawData(rowBytes)), nil
+}
+
+// cursorOf reads the helper columns the query added, removes them from the
+// row and returns the cursor of the row.
+func (iter *Iterator) cursorOf(row map[string]any) (*Cursor, error) {
+	text := func(name string) (string, error) {
+		v, ok := row[name]
+		delete(row, name)
+
+		s, isString := v.(string)
+		if !ok || !isString {
+			return "", fmt.Errorf("cursor column %q missing from the row", name)
+		}
+
+		return s, nil
+	}
+
+	o, err := text(helperOrdering)
+	if err != nil {
+		return nil, err
+	}
+
+	h, err := text(helperHash)
+	if err != nil {
+		return nil, err
+	}
+
+	c := &Cursor{Ordering: Typed{Type: iter.orderingType, Value: o}, Hash: h}
+
+	for i := range iter.keyColumns {
+		v, err := text(fmt.Sprintf("%s%d", helperKey, i))
+		if err != nil {
+			return nil, err
+		}
+
+		c.Keys = append(c.Keys, Typed{Type: iter.keyTypes[i], Value: v})
+	}
+
+	return c, nil
 }
 
 // Stop stops iterators and closes database connection.
@@ -219,31 +556,190 @@ func (iter *Iterator) Stop() error {
 	return nil
 }
 
-// loadRows selects a batch of rows from a database, based on the
-// table, columns, orderingColumn, batchSize and the current position.
+func quote(s string) string {
+	return "'" + strings.NewReplacer(`\`, `\\`, "'", `\'`).Replace(s) + "'"
+}
+
+func ident(s string) string {
+	return "`" + strings.NewReplacer(`\`, `\\`, "`", "\\`").Replace(s) + "`"
+}
+
+// compare renders `(ordering, keys..., hash) <op> (CAST(...), ..., 'hash')`
+// for the part of the tuple the cursor holds. A cursor without a hash (from
+// a version 1 position) compares the ordering value only.
+// guard: tuple-cursor tests=TestSourceResume_(TiedOrdering|RowsIdenticalOnTheCursorColumns)
+func (iter *Iterator) compare(c *Cursor, op string) string {
+	cols := []string{ident(iter.orderingColumn)}
+	vals := []string{fmt.Sprintf("CAST(%s AS %s)", quote(c.Ordering.Value), c.Ordering.Type)}
+
+	for i, k := range c.Keys {
+		cols = append(cols, ident(iter.keyColumns[i]))
+		vals = append(vals, fmt.Sprintf("CAST(%s AS %s)", quote(k.Value), k.Type))
+	}
+
+	if c.Hash != "" {
+		cols = append(cols, iter.rowHash)
+		vals = append(vals, quote(c.Hash))
+	}
+
+	return fmt.Sprintf("(%s) %s (%s)", strings.Join(cols, ", "), op, strings.Join(vals, ", "))
+}
+
+func (iter *Iterator) orderBy(desc bool) string {
+	cols := []string{ident(iter.orderingColumn)}
+	for _, k := range iter.keyColumns {
+		cols = append(cols, ident(k))
+	}
+
+	cols = append(cols, iter.rowHash)
+
+	dir := ""
+	if desc {
+		dir = " DESC"
+	}
+
+	return strings.Join(cols, dir+", ") + dir
+}
+
+// helperSelect adds the text of the cursor columns to the select list: the
+// position is built from what ClickHouse prints, not from the Go values the
+// driver decoded.
+func (iter *Iterator) helperSelect() string {
+	parts := []string{fmt.Sprintf("toString(%s) AS %s", ident(iter.orderingColumn), ident(helperOrdering))}
+
+	for i, k := range iter.keyColumns {
+		parts = append(parts, fmt.Sprintf("toString(%s) AS %s", ident(k), ident(fmt.Sprintf("%s%d", helperKey, i))))
+	}
+
+	parts = append(parts, fmt.Sprintf("%s AS %s", iter.rowHash, ident(helperHash)))
+
+	return strings.Join(parts, ", ")
+}
+
+// loadRows selects the next batch after the cursor, and closes the previous
+// result set first: it holds a connection and a server-side cursor.
+// guard: close-rows tests=TestSource_ClosesResultSets
 func (iter *Iterator) loadRows(ctx context.Context) error {
-	sb := sqlbuilder.NewSelectBuilder().
-		Select("*").
-		From(iter.table).
-		OrderBy(iter.orderingColumn).
-		Limit(iter.batchSize)
+	if iter.rows != nil {
+		if err := iter.rows.Close(); err != nil {
+			return fmt.Errorf("close previous rows: %w", err)
+		}
 
-	if iter.position.LastProcessedValue != nil {
-		sb.Where(sb.GreaterThan(iter.orderingColumn, iter.position.LastProcessedValue))
+		iter.rows = nil
 	}
 
-	if iter.position.LatestSnapshotValue != nil {
-		sb.Where(sb.LessEqualThan(iter.orderingColumn, iter.position.LatestSnapshotValue))
+	var where []string
+
+	iter.skip = 0
+
+	if c := iter.position.Cursor; c != nil {
+		// With a hash the comparison is inclusive: the rows identical to the
+		// cursor row come first and the ones already handed out are skipped
+		// in advance, so a row that was deleted in the meantime cannot make
+		// the skip eat a row that was not read.
+		op := ">"
+		if c.inclusive || c.Hash != "" {
+			op = ">="
+		}
+
+		where = append(where, iter.compare(c, op))
+
+		if c.Hash != "" {
+			iter.skip = c.Seen
+		}
 	}
 
-	query, args := sb.Build()
+	if e := iter.position.SnapshotEnd; e != nil {
+		where = append(where, iter.compare(e, "<="))
+	}
 
-	rows, err := iter.db.QueryxContext(ctx, query, args...)
+	query := fmt.Sprintf("SELECT *, %s FROM %s", iter.helperSelect(), iter.table)
+	if len(where) > 0 {
+		query += " WHERE " + strings.Join(where, " AND ")
+	}
+
+	query += fmt.Sprintf(" ORDER BY %s LIMIT %d", iter.orderBy(false), iter.batchSize+iter.skip)
+
+	rows, err := iter.db.QueryxContext(ctx, query)
 	if err != nil {
-		return fmt.Errorf("execute select query %q, %v: %w", query, args, err)
+		return fmt.Errorf("execute select query %q: %w", query, err)
 	}
 
 	iter.rows = rows
+
+	return nil
+}
+
+// maxCursor returns the cursor of the last row in order, or nil for an empty
+// table.
+func (iter *Iterator) maxCursor(ctx context.Context) (*Cursor, error) {
+	query := fmt.Sprintf("SELECT %s FROM %s ORDER BY %s LIMIT 1", iter.helperSelect(), iter.table, iter.orderBy(true))
+
+	//nolint:sqlclosecheck // false positive, see: https://github.com/ryanrolds/sqlclosecheck/issues/35
+	rows, err := iter.db.QueryxContext(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("execute %q: %w", query, err)
+	}
+	defer rows.Close()
+
+	if !rows.Next() {
+		return nil, rows.Err()
+	}
+
+	row := make(map[string]any)
+	if err := rows.MapScan(row); err != nil {
+		return nil, fmt.Errorf("scan: %w", err)
+	}
+
+	c, err := iter.cursorOf(row)
+	if err != nil {
+		return nil, err
+	}
+
+	// Rows identical to the last one are all in the table already: the
+	// cursor counts them as handed out, so a tail does not re-read them.
+	query = fmt.Sprintf("SELECT count() FROM %s WHERE %s", iter.table, iter.compare(c, "="))
+	if err := iter.db.QueryRowxContext(ctx, query).Scan(&c.Seen); err != nil {
+		return nil, fmt.Errorf("count the rows equal to the last one: %w", err)
+	}
+
+	return c, nil
+}
+
+// checkRewound runs when a poll found nothing: if the table has rows and all
+// of them are below the cursor, the table was truncated, recreated or
+// restored, and rows inserted from now on would be skipped. It cannot see a
+// table that was emptied (a table with no rows has nothing below the cursor),
+// and it runs at most every rewindEvery.
+// guard: rewound tests=TestSourceExternalState_TableTruncated
+func (iter *Iterator) checkRewound(ctx context.Context) error {
+	c := iter.position.Cursor
+	if c == nil {
+		return nil
+	}
+
+	if iter.rewindEvery > 0 && time.Since(iter.lastRewind) < iter.rewindEvery {
+		return nil
+	}
+
+	iter.lastRewind = time.Now()
+
+	query := fmt.Sprintf("SELECT count(), countIf(%s >= CAST(%s AS %s)) FROM %s",
+		ident(iter.orderingColumn), quote(c.Ordering.Value), c.Ordering.Type, iter.table)
+
+	var total, atOrAbove uint64
+	if err := iter.db.QueryRowxContext(ctx, query).Scan(&total, &atOrAbove); err != nil {
+		return fmt.Errorf("check the table against the cursor: %w", err)
+	}
+
+	if total > 0 && atOrAbove == 0 {
+		return &codes.Error{
+			Code: codes.SourceRewound, Param: "table",
+			Msg: fmt.Sprintf("all %d rows of %q are below the cursor (ordering %s): the table was truncated, recreated or "+
+				"restored, and rows inserted now would be skipped", total, iter.table, c.Ordering.Value),
+			Fix: "if the table was reset on purpose, reset the pipeline's position and re-read it; otherwise find what changed the table", //nolint:lll // message text
+		}
+	}
 
 	return nil
 }
@@ -255,75 +751,31 @@ func (iter *Iterator) populateKeyColumns(ctx context.Context, database string) e
 		return nil
 	}
 
-	sb := sqlbuilder.NewSelectBuilder().
-		Select("name").
-		From("system.columns").
-		Where("is_in_primary_key = 1")
-
-	sb.Where(sb.Equal("table", iter.table))
-
-	if database != "" {
-		sb.Where(sb.Equal("database", database))
-	}
-
-	query, args := sb.Build()
-
 	//nolint:sqlclosecheck // false positive, see: https://github.com/ryanrolds/sqlclosecheck/issues/35
-	rows, err := iter.db.QueryxContext(ctx, query, args...)
+	rows, err := iter.db.QueryxContext(ctx,
+		"SELECT name FROM system.columns WHERE database = if(? = '', currentDatabase(), ?) AND table = ? "+
+			"AND is_in_primary_key = 1 ORDER BY position", database, database, iter.table)
 	if err != nil {
-		return fmt.Errorf("execute select primary keys query %q, %v: %w", query, args, err)
+		return fmt.Errorf("execute select primary keys query: %w", err)
 	}
 	defer rows.Close()
 
-	keyColumn := ""
 	for rows.Next() {
+		var keyColumn string
 		if err = rows.Scan(&keyColumn); err != nil {
 			return fmt.Errorf("scan key column value: %w", err)
 		}
 
 		iter.keyColumns = append(iter.keyColumns, keyColumn)
 	}
+
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("failed to iterate over rows: %w", err)
 	}
 
-	if len(iter.keyColumns) != 0 {
-		return nil
+	if len(iter.keyColumns) == 0 {
+		iter.keyColumns = []string{iter.orderingColumn}
 	}
-
-	iter.keyColumns = []string{iter.orderingColumn}
 
 	return nil
-}
-
-// latestSnapshotValue returns most recent value of orderingColumn column.
-func (iter *Iterator) latestSnapshotValue(ctx context.Context) (any, error) {
-	var latestSnapshotValue any
-
-	// Build, not String: Limit is a placeholder in go-sqlbuilder, and String
-	// leaves a bare "?" in the statement (ClickHouse: Syntax error).
-	query, args := sqlbuilder.NewSelectBuilder().
-		Select(iter.orderingColumn).
-		From(iter.table).
-		OrderBy(iter.orderingColumn).Desc().
-		Limit(1).
-		Build()
-
-	//nolint:sqlclosecheck // false positive, see: https://github.com/ryanrolds/sqlclosecheck/issues/35
-	rows, err := iter.db.QueryxContext(ctx, query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("execute select latest snapshot value query %q: %w", query, err)
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		if err = rows.Scan(&latestSnapshotValue); err != nil {
-			return nil, fmt.Errorf("scan latest snapshot value: %w", err)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("failed to iterate over rows: %w", err)
-	}
-
-	return latestSnapshotValue, nil
 }

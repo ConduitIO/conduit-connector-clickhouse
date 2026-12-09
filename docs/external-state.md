@@ -6,11 +6,11 @@ closed. Audited on 2026-12-08 against `clickhouse/clickhouse-server:25.3`
 (25.3.14.14): the connector was driven through the SDK against a real server
 started with `make up`.
 
-Status column: **gap** means the connector still loses, duplicates or alters a
-record in that case at this commit and a named change fixes it; **verified**
-means a test against the real server shows the current behaviour. A gap is
-never resolved by documenting it. Each row names the change that closes it
-(C2 destination, C3 source, C4 verification suite).
+Each row says what the connector did, what it does now and the test that proves
+it, against the real server. A gap is never resolved by documenting it: it is
+fixed, or the connector refuses to continue with a coded error. Changes: C1
+(migration), C2 (destination), C3 (source), C4 (verification suite, still to
+come: replica failover, quorum, server restart, kill -9 chaos, upgrade test).
 
 ## Destination
 
@@ -44,16 +44,21 @@ never resolved by documenting it. Each row names the change that closes it
 
 ## Source
 
-| Case | Before | Status | Closed by | Test |
-|---|---|---|---|---|
-| Source `Open` with no position and `snapshot: true` or `false` | **failed on every real server**: the latest-value query was built with `String()`, which leaves `LIMIT ?` in the statement, and ClickHouse answered `Syntax error ... failed at position 85 (?)`. The unit tests used mocks and never ran it | fixed here | this change (C1) | `TestSource_Read_tableHasNoData` and the acceptance suite fail without it (reverting the fix: `--- FAIL: TestSource_Read_tableHasNoData`) |
-| `Teardown` while the SDK's read goroutine is in `Read` | data race on the iterator (SDK v0.18.1 does not wait for the read goroutine) | fixed here | this change (C1), iterator guarded by a mutex | `TestTeardownRacesRead` |
-| Ordering ties at a batch boundary | rows tying with the last row of a batch are skipped (CS-1) | **gap** | C3: tuple cursor | `TestSourceResume_TiedOrdering` |
-| Row inserted below the cursor (late insert, replica lag, same-second `DateTime`) | never read (CS-1) | **gap**; no detector can see it soundly | C3: the source refuses to start without `ordering.guarantee: insert-monotonic` | `TestSourceExternalState_OrderingUndeclaredRefused` |
-| Table truncated or recreated | cursor ahead of the data, new rows below it skipped | **gap** | C3: `CLICKHOUSE_SOURCE_REWOUND` | `TestSourceExternalState_TableTruncated` |
-| Position round trip of `Int64`/`UInt64` above 2^53 and `DateTime64` | goes through JSON `any`, precision lost (CS-2) | **gap** (suspected) | C3: typed position | `TestSourcePosition_TypedRoundTrip` |
-| Updates and deletes in the table | never seen: the mode is an append-only tail, not CDC (CS-3) | naming | C3 | n/a |
-| Result set not closed between polls | cursor and connection leak per poll (CS-4) | **gap** (resource) | C3 | `TestSource_ClosesResultSets` |
+| Case | Before | Status | Test |
+|---|---|---|---|
+| `Open` with no position | **failed on every real server**: the latest-value query was built with `String()`, which leaves `LIMIT ?` in the statement (`Syntax error ... failed at position 85 (?)`) | fixed in C1 | `TestSource_Read_tableHasNoData` fails without the fix |
+| `Teardown` while the SDK's read goroutine is in `Read` | data race on the iterator (SDK v0.18.1 does not wait for the read goroutine) | fixed in C1 | `TestTeardownRacesRead` |
+| Ordering ties at a batch boundary | rows tying with the last row of a batch were skipped (`WHERE ordering > last`, CS-1) | **fixed in C3**: tuple cursor `(ordering, keys)` | `TestSourceResume_TiedOrdering` (five rows tie on the ordering value, batch size 2; also resumed in the middle of the tie). With the cursor reduced to the ordering value it fails: `read [1 2], want [1 2 3 4 5]` |
+| Rows identical on the ordering and key columns, or in every column (a `MergeTree` table after a `plain` redelivery, or a primary key that is not unique) | all but the first were skipped: `(ordering, key) > last` cannot step over a row that equals the cursor. Found by the SDK acceptance suite v2 (DST-04) reading back a destination that held replayed rows | **fixed in C3**: a hash of the whole row is the last element of the cursor, and the position counts identical rows handed out | `TestSourceResume_RowsIdenticalOnTheCursorColumns`: 8 rows, 4 identical and 2 differing only in a non-key column; read 4 without the fix, all 8 with it, and a resume after each record delivers exactly the rest |
+| `ADD COLUMN`, `DROP COLUMN`, `MODIFY COLUMN`, or changed `keyColumns` between a stop and a restart | (a row hash over every current column changed for every row on `ADD COLUMN`: a restart skipped 11 of 40 rows in a reviewer's run on 25.3) | **fixed**: the position records the hashed columns (name, type) and the ordering and key columns; `ADD COLUMN` changes nothing; a dropped or retyped hashed column, or other `keyColumns`, is `CLICKHOUSE_POSITION_MISMATCH` | `TestSourceResume_AddColumnWhileStopped` (read 24 instead of 20 with the hash over the current columns), `TestSourceExternalState_HashSpecMismatch` |
+| Row inserted below the cursor (late insert, replica lag, same-second `DateTime`) | never read (CS-1); no check can see it soundly: deletes, TTL and merges mask a count | **refused at Open without the declaration** `ordering.guarantee: insert-monotonic`: `CLICKHOUSE_SOURCE_ORDERING_UNDECLARED`. A violation of the declaration is the declarer's and stays undetected, stated in the README | `TestSourceExternalState_OrderingUndeclaredRefused`, `TestSourceExternalState_LateRowNotClaimedDetected` (asserts the late row is still skipped, so the limitation stays visible) |
+| Table truncated or recreated while running | cursor ahead of the data; new rows below it skipped | **fixed in C3** when the table has rows and all are below the cursor: `CLICKHOUSE_SOURCE_REWOUND`. A table with no rows cannot be told apart from an emptied one | `TestSourceExternalState_TableTruncated` |
+| Position round trip of `Int64`/`UInt64` above 2^53 and `DateTime64` | JSON `any` through `float64`: precision lost (CS-2) | **fixed in C3**: typed position, text values, version field | `TestSourcePosition_TypedRoundTrip` (`UInt64` near 2^64 and `Int64` 2^53+1), `TestSourcePosition_DateTime64Ordering` (rows one microsecond apart), `TestPosition_RoundTrip` |
+| Position written by an earlier version | `{"lastProcessedValue": ...}` | resumes with the ordering value **inclusive** (rows that tie are read again, none skipped); a number above 2^53 is `CLICKHOUSE_POSITION_UNSUPPORTED`; a newer position version is refused | `TestSourceResume_LegacyPosition`, `TestLegacyText`, `TestParseSDKPosition_Legacy` |
+| Nullable ordering or key column, unknown column | undefined | `CLICKHOUSE_CONFIG_INVALID` at Open | `TestSource_NullableOrderingRefused` |
+| Updates and deletes in the table | never seen: the mode is an append-only tail, not CDC (CS-3) | renamed in the README, the spec and the log; behaviour unchanged by design | n/a |
+| Result set not closed between polls | cursor and connection leak per poll (CS-4) | fixed in C3 | `TestSource_ClosesResultSets` |
+| `rows.Err()` after a failed poll | ignored: a broken stream looked like "no more rows" | fixed in C3 | covered by the iterator's error paths |
 
 ## Not covered
 

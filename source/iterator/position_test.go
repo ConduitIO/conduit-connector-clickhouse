@@ -1,4 +1,4 @@
-// Copyright © 2022 Meroxa, Inc. & Yalantis
+// Copyright © 2026 Meroxa, Inc. & Yalantis
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,162 +15,78 @@
 package iterator
 
 import (
-	"errors"
-	"reflect"
 	"testing"
 
+	"github.com/conduitio-labs/conduit-connector-clickhouse/codes"
 	"github.com/conduitio/conduit-commons/opencdc"
 )
 
-func TestParseSDKPosition(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name string
-		in   opencdc.Position
-		want Position
-		err  error
-	}{
-		{
-			name: "success_position_is_nil",
-			in:   nil,
-			want: Position{},
+func TestPosition_RoundTrip(t *testing.T) {
+	in := Position{
+		Cursor: &Cursor{
+			Ordering: Typed{Type: "UInt64", Value: "18446744073709551615"},
+			Keys:     []Typed{{Type: "Int64", Value: "9007199254740993"}, {Type: "DateTime64(3, 'UTC')", Value: "2024-01-01 10:00:00.123"}}, //nolint:lll // message text
 		},
-		{
-			name: "success_float64_fields",
-			in: opencdc.Position(`{
-			   "lastProcessedValue":10,
-			   "latestSnapshotValue":30
-			}`),
-			want: Position{
-				LastProcessedValue:  float64(10),
-				LatestSnapshotValue: float64(30),
-			},
-		},
-		{
-			name: "success_string_fields",
-			in: opencdc.Position(`{
-			   "lastProcessedValue":"abc",
-			   "latestSnapshotValue":"def"
-			}`),
-			want: Position{
-				LastProcessedValue:  "abc",
-				LatestSnapshotValue: "def",
-			},
-		},
-		{
-			name: "success_lastProcessedValue_only",
-			in: opencdc.Position(`{
-			   "lastProcessedValue":10
-			}`),
-			want: Position{
-				LastProcessedValue: float64(10),
-			},
-		},
-		{
-			name: "success_latestSnapshotValue_only",
-			in: opencdc.Position(`{
-			   "latestSnapshotValue":30
-			}`),
-			want: Position{
-				LatestSnapshotValue: float64(30),
-			},
-		},
-		{
-			name: "failure_required_url_and_table",
-			in:   opencdc.Position("invalid"),
-			err: errors.New("unmarshal opencdc.Position into Position: " +
-				"invalid character 'i' looking for beginning of value"),
-		},
+		SnapshotEnd: &Cursor{Ordering: Typed{Type: "UInt64", Value: "18446744073709551615"}},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
+	raw, err := in.marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
 
-			got, err := ParseSDKPosition(tt.in)
-			if err != nil {
-				if tt.err == nil {
-					t.Errorf("unexpected error: %s", err.Error())
+	out, err := ParseSDKPosition(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-					return
-				}
-
-				if err.Error() != tt.err.Error() {
-					t.Errorf("unexpected error, got: %s, want: %s", err.Error(), tt.err.Error())
-
-					return
-				}
-
-				return
-			}
-
-			if !reflect.DeepEqual(*got, tt.want) {
-				t.Errorf("got: %v, want: %v", *got, tt.want)
-			}
-		})
+	if out.Version != positionVersion || out.Cursor.Ordering != in.Cursor.Ordering || out.Cursor.Keys[0] != in.Cursor.Keys[0] || //nolint:lll // message text
+		out.Cursor.Keys[1] != in.Cursor.Keys[1] || out.SnapshotEnd.Ordering != in.SnapshotEnd.Ordering {
+		t.Fatalf("round trip changed the position: %s -> %+v", raw, out)
 	}
 }
 
-func TestMarshal(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name string
-		in   Position
-		want opencdc.Position
-	}{
-		{
-			name: "success_position_is_nil",
-			in:   Position{},
-			want: opencdc.Position(`{"lastProcessedValue":null,"latestSnapshotValue":null}`),
-		},
-		{
-			name: "success_integer_fields",
-			in: Position{
-				LastProcessedValue:  10,
-				LatestSnapshotValue: 30,
-			},
-			want: opencdc.Position(`{"lastProcessedValue":10,"latestSnapshotValue":30}`),
-		},
-		{
-			name: "success_string_fields",
-			in: Position{
-				LastProcessedValue:  "abc",
-				LatestSnapshotValue: "def",
-			},
-			want: opencdc.Position(`{"lastProcessedValue":"abc","latestSnapshotValue":"def"}`),
-		},
-		{
-			name: "success_lastProcessedValue_only",
-			in: Position{
-				LastProcessedValue: float64(10),
-			},
-			want: opencdc.Position(`{"lastProcessedValue":10,"latestSnapshotValue":null}`),
-		},
-		{
-			name: "success_latestSnapshotValue_only",
-			in: Position{
-				LatestSnapshotValue: float64(30),
-			},
-			want: opencdc.Position(`{"lastProcessedValue":null,"latestSnapshotValue":30}`),
-		},
+func TestParseSDKPosition_Legacy(t *testing.T) {
+	pos, err := ParseSDKPosition(opencdc.Position(`{"lastProcessedValue": 10, "latestSnapshotValue": "abc"}`))
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
+	if !pos.legacy() {
+		t.Fatalf("not read as a version 1 position: %+v", pos)
+	}
 
-			got, err := tt.in.marshal()
-			if err != nil {
-				t.Errorf("unexpected error: %s", err.Error())
+	if pos, err = ParseSDKPosition(nil); err != nil || pos.legacy() || pos.Cursor != nil {
+		t.Fatalf("nil position: %+v, %v", pos, err)
+	}
 
-				return
-			}
+	if _, err = ParseSDKPosition(opencdc.Position(`not json`)); err == nil {
+		t.Fatal("garbage was accepted")
+	}
 
-			if !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("got: %v, want: %v", string(got), string(tt.want))
-			}
-		})
+	// A position written by a newer connector is refused, not guessed at.
+	_, err = ParseSDKPosition(opencdc.Position(`{"version": 99}`))
+	if codes.Of(err) != codes.PositionUnsupported {
+		t.Fatalf("version 99: %v", err)
+	}
+}
+
+func TestLegacyText(t *testing.T) {
+	for _, tt := range []struct {
+		in   any
+		want string
+		code string
+	}{
+		{in: float64(10), want: "10"},
+		{in: float64(-3), want: "-3"},
+		{in: "2024-01-01 10:00:00", want: "2024-01-01 10:00:00"},
+		{in: float64(1 << 53), code: codes.PositionUnsupported}, // went through float64: may not be the value read
+		{in: float64(1e19), code: codes.PositionUnsupported},
+		{in: []any{1}, code: codes.PositionUnsupported},
+	} {
+		got, err := legacyText(tt.in)
+		if codes.Of(err) != tt.code || got != tt.want {
+			t.Errorf("legacyText(%v) = %q, %v; want %q, code %q", tt.in, got, err, tt.want, tt.code)
+		}
 	}
 }
