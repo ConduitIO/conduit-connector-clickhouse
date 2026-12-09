@@ -39,6 +39,7 @@ come: replica failover, quorum, server restart, kill -9 chaos, upgrade test).
 | Column added while running | the cached types made an unknown column fail loudly | the table is described again once; found: written; not found: `CLICKHOUSE_SCHEMA_DRIFT` | `TestDestination_TableAlteredWhileRunning` |
 | Table dropped and recreated with other types while running | `INSERT` fails (loud); cached types stale | the cache is dropped on any failed write; the next write describes again | `TestDestination_TableAlteredWhileRunning` |
 | `async_insert` enabled in the server profile | an insert could return before the data was durable | inserts are sent with `async_insert = 0` | covered by the setting; no test can force a profile here |
+| Writer process killed with SIGKILL, restarted from the last acknowledged record | n/a | zero loss; `plain` may hold duplicates (none observed in the runs below), `versioned` collapses to one row per key | `TestDestinationChaos_KillMinus9`: 200000 records in batches of 1000, writer killed at random instants (3 kills per mode in a local run, the test requires at least 3), every id present, `FINAL` exactly 200000 rows in versioned mode |
 | Replica lag or failover to a replica behind | out of the connector's control | open, C4 (needs a two-node compose) | `TestDestinationExternalState_ReplicaFailover` (C4) |
 | Privilege revoked, quorum not reached, server restart mid-batch | statement error (loud); the batch is retried from the failed record | unchanged, C4 adds the tests | C4 |
 
