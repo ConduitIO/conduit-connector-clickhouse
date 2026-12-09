@@ -1,0 +1,20 @@
+# 2026/12/08 20:26:19.224745 [TestDestinationOrdering_RandomOpsMatchModel] [rapid] draw ops: []destination.op{destination.op{kind:2, key:1, name:"a"}}
+# 2026/12/08 20:26:19.224753 [TestDestinationOrdering_RandomOpsMatchModel] [rapid] draw batch: 1
+# 2026/12/08 20:26:19.226359 [TestDestinationOrdering_RandomOpsMatchModel] Write = 0, key {"id":1}: [CLICKHOUSE_ROW_NOT_FOUND] the update record names a key with no row in "CONDUIT_DST_6d701fab6d4d" (`id` = 1); ALTER TABLE ... UPDATE would match nothing and store nothing (parameter "keyColumns"). Fix: send the create (or snapshot) record first, or use write.mode versioned, where an update is an insert; want 1, nil
+# 
+v0.4.8#1190207203709173100
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0

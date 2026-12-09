@@ -135,11 +135,80 @@ specification:
         validations:
           - type: required
             value: ""
+      - name: columns.useDefaults
+        description: |-
+          UseDefaults lets a record that has no value for a column with a DEFAULT
+          be inserted without it, so the server applies the default. Off by
+          default: a record that lacks a column is refused with
+          CLICKHOUSE_COLUMN_MISSING instead of getting the type's zero value or a
+          default nobody chose. A Nullable column with no value is NULL either way.
+        type: bool
+        default: "false"
+        validations: []
+      - name: deleted.column
+        description: |-
+          DeletedColumn is the is_deleted column of the ReplacingMergeTree table
+          (the second argument of the engine). A delete record in `versioned`
+          mode is a row with this column set to 1.
+        type: string
+        default: ""
+        validations: []
       - name: keyColumns
         description: KeyColumns are the names of the key columns, separated by commas.
         type: string
         default: ""
         validations: []
+      - name: mutation.timeout
+        description: MutationTimeout bounds the wait for one mutation in `mutation` mode.
+        type: duration
+        default: 5m
+        validations: []
+      - name: tables.allowed
+        description: |-
+          TablesAllowed lists tables, besides `table`, that the record metadata
+          `clickhouse.table` may name. Any other table name in the metadata is
+          refused with CLICKHOUSE_TABLE_NOT_ALLOWED.
+        type: string
+        default: ""
+        validations: []
+      - name: version.column
+        description: |-
+          VersionColumn is the version column of the ReplacingMergeTree table
+          (the first argument of the engine). Needed by `versioned`.
+        type: string
+        default: ""
+        validations: []
+      - name: version.from
+        description: |-
+          VersionFrom says where the version of a record comes from:
+          `metadata:<key>` reads a record metadata value, `payload:<column>`
+          reads a payload field. The value must be monotonic per key and
+          identical every time the same change is read (a row version, a log
+          sequence number). It is converted to the column's type exactly. The
+          wall clock and opencdc.readAt are never used: readAt is stamped again
+          on every read. Needed by `versioned`.
+        type: string
+        default: ""
+        validations: []
+      - name: write.mode
+        description: |-
+          WriteMode is how records are applied. `plain` inserts create and
+          snapshot records and refuses update and delete records with
+          CLICKHOUSE_ENGINE_UNSUPPORTED_OP; a record redelivered after a crash is
+          inserted again, so a MergeTree table can hold duplicates. `mutation`
+          applies updates and deletes with ALTER TABLE ... UPDATE/DELETE and
+          waits for each mutation (mutations_sync = 2); mutations rewrite data
+          parts, so use it for low-rate corrections only. `versioned` writes
+          every record, deletes included, as an insert into a ReplacingMergeTree
+          table with a version column (and an is_deleted column for deletes);
+          a redelivered record has the same version and collapses at merge.
+          `auto` (the default) selects `versioned` for a ReplacingMergeTree table
+          when `version.column` is set, and `plain` otherwise.
+        type: string
+        default: auto
+        validations:
+          - type: inclusion
+            value: auto,plain,mutation,versioned
       - name: sdk.batch.delay
         description: Maximum delay before an incomplete batch is written to the destination.
         type: duration

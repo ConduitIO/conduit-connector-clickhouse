@@ -26,6 +26,44 @@ import (
 // the connection URL (or the user cannot see it).
 const TableNotFound = "CLICKHOUSE_TABLE_NOT_FOUND"
 
+// EngineUnsupportedOp: the table's engine, or the configured write.mode, cannot
+// apply an update or delete record, and the record was not written.
+const EngineUnsupportedOp = "CLICKHOUSE_ENGINE_UNSUPPORTED_OP"
+
+// VersionUndefined: write.mode versioned needs a version for every record and
+// the configuration or the record does not provide one.
+const VersionUndefined = "CLICKHOUSE_VERSION_UNDEFINED"
+
+// ValueUnsupported: a record value cannot be stored in its column exactly
+// (type mismatch, out of range, precision or scale that would be lost, a
+// column type the connector cannot write).
+const ValueUnsupported = "CLICKHOUSE_VALUE_UNSUPPORTED"
+
+// NullViolation: a null for a column that is not Nullable.
+const NullViolation = "CLICKHOUSE_NULL_VIOLATION"
+
+// SchemaDrift: a record carries a column the table does not have, or lacks a
+// column a versioned write needs.
+const SchemaDrift = "CLICKHOUSE_SCHEMA_DRIFT"
+
+// TableNotAllowed: the record's `clickhouse.table` metadata names a table that
+// is neither the configured table nor in tables.allowed.
+const TableNotAllowed = "CLICKHOUSE_TABLE_NOT_ALLOWED"
+
+// MutationNotApplied: an ALTER TABLE ... UPDATE/DELETE did not finish.
+const MutationNotApplied = "CLICKHOUSE_MUTATION_NOT_APPLIED"
+
+// ConfigInvalid: the configuration is inconsistent with the table.
+const ConfigInvalid = "CLICKHOUSE_CONFIG_INVALID"
+
+// ColumnMissing: a record lacks a column the table needs; ClickHouse would
+// store the type's zero value (0, "", 1970-01-01) in its place.
+const ColumnMissing = "CLICKHOUSE_COLUMN_MISSING"
+
+// RowNotFound: an update record names a key with no row in the table; the
+// mutation would match nothing and store nothing.
+const RowNotFound = "CLICKHOUSE_ROW_NOT_FOUND"
+
 // Error is an error with a stable code, the configuration parameter it
 // concerns and a suggested fix.
 type Error struct {
