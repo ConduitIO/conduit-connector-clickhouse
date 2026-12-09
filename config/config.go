@@ -1,4 +1,4 @@
-// Copyright © 2023 Meroxa, Inc. & Yalantis
+// Copyright © 2026 Meroxa, Inc. & Yalantis
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,24 +12,66 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Package config holds the configuration shared by the ClickHouse source and
+// destination. The parameter names are the ones the connector has always
+// used (url, table, keyColumns), so existing pipelines keep working.
 package config
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/ClickHouse/clickhouse-go/v2"
+)
 
 const (
 	// URL is the configuration name of the url.
 	URL = "url"
 	// Table is the configuration name of the table.
 	Table = "table"
-	// KeyColumns is the configuration name of key column names (for the DestinationConfig),
-	// or of the names of the columns to build the record.Key (for the SourceConfig), separated by commas.
+	// KeyColumns is the configuration name of key column names (for the destination),
+	// or of the names of the columns to build the record.Key (for the source), separated by commas.
 	KeyColumns = "keyColumns"
 )
 
 // Config is the configuration needed to connect to ClickHouse database.
 type Config struct {
-	// URL is the configuration of the connection string to connect to ClickHouse database.
+	// URL is the connection string of the ClickHouse database, for example
+	// `clickhouse://user:password@host:9000/database`. The database in the
+	// URL is the database the table lives in.
 	URL string `json:"url" validate:"required"`
-	// Table is the configuration of the table name.
-	Table string `validate:"required"`
-	// KeyColumns is the configuration of key column names, separated by commas.
-	KeyColumns []string
+	// Table is the name of the table to read from or write to.
+	Table string `json:"table" validate:"required"`
+	// KeyColumns are the names of the key columns, separated by commas.
+	KeyColumns []string `json:"keyColumns"`
 }
+
+// Validate checks that the URL parses.
+func (c Config) Validate() error {
+	var errs []error
+	if _, err := clickhouse.ParseDSN(c.URL); err != nil {
+		errs = append(errs, fmt.Errorf("%q is not a valid ClickHouse URL: %w", URL, err))
+	}
+
+	return errors.Join(errs...)
+}
+
+// Database returns the database named in the URL, or "" for the default.
+func (c Config) Database(_ context.Context) (string, error) {
+	opts, err := clickhouse.ParseDSN(c.URL)
+	if err != nil {
+		return "", fmt.Errorf("parse dsn: %w", err)
+	}
+
+	return opts.Auth.Database, nil
+}
+
+const (
+	// OrderingColumn is the source's configuration name of the ordering column.
+	OrderingColumn = "orderingColumn"
+	// Snapshot is the source's configuration name of the snapshot switch.
+	Snapshot = "snapshot"
+	// BatchSize is the source's configuration name of the batch size.
+	BatchSize = "batchSize"
+)

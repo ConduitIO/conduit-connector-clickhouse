@@ -18,11 +18,11 @@ package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync"
 
-	cconfig "github.com/conduitio-labs/conduit-connector-clickhouse/config"
 	"github.com/conduitio-labs/conduit-connector-clickhouse/source/iterator"
-	"github.com/conduitio/conduit-commons/config"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 )
@@ -41,33 +41,27 @@ type Iterator interface {
 type Source struct {
 	sdk.UnimplementedSource
 
-	config   cconfig.SourceConfig
+	config Config
+
+	// mu guards iterator. The SDK's read goroutine calls Read while Conduit
+	// calls Teardown, and in SDK v0.18.1 Teardown does not wait for that
+	// goroutine before it reaches this connector, so the two overlap.
+	mu       sync.RWMutex
 	iterator Iterator
 }
 
+// errNotOpen is returned by Read when the source was never opened or was torn
+// down while the SDK's read goroutine was still running.
+var errNotOpen = errors.New("source is not open or was torn down")
+
 // NewSource initialises a new source.
 func NewSource() sdk.Source {
-	return sdk.SourceWithMiddleware(&Source{}, sdk.DefaultSourceMiddleware()...)
+	return sdk.SourceWithMiddleware(&Source{})
 }
 
-// Parameters returns a map of named Parameters that describe how to configure the Source.
-func (s *Source) Parameters() config.Parameters {
-	return s.config.Parameters()
-}
-
-// Configure parses and stores configurations,
-// returns an error in case of invalid configuration.
-func (s *Source) Configure(ctx context.Context, cfg config.Config) error {
-	sdk.Logger(ctx).Info().Msg("Configuring ClickHouse Source...")
-
-	var config cconfig.SourceConfig
-	err := sdk.Util.ParseConfig(ctx, cfg, &config, NewSource().Parameters())
-	if err != nil {
-		return err
-	}
-	s.config = config
-
-	return nil
+// Config returns the source configuration the SDK decodes into.
+func (s *Source) Config() sdk.SourceConfig {
+	return &s.config
 }
 
 // Open parses the position and initializes the iterator.
@@ -79,10 +73,21 @@ func (s *Source) Open(ctx context.Context, position opencdc.Position) error {
 		return fmt.Errorf("parse position: %w", err)
 	}
 
-	s.iterator, err = iterator.New(ctx, driverName, pos, s.config)
+	it, err := iterator.New(ctx, driverName, pos, iterator.Params{
+		URL:            s.config.URL,
+		Table:          s.config.Table,
+		KeyColumns:     s.config.KeyColumns,
+		OrderingColumn: s.config.OrderingColumn,
+		Snapshot:       s.config.Snapshot,
+		BatchSize:      s.config.BatchSize,
+	})
 	if err != nil {
 		return fmt.Errorf("new iterator: %w", err)
 	}
+
+	s.mu.Lock()
+	s.iterator = it
+	s.mu.Unlock()
 
 	return nil
 }
@@ -90,6 +95,13 @@ func (s *Source) Open(ctx context.Context, position opencdc.Position) error {
 // Read returns the next record.
 func (s *Source) Read(ctx context.Context) (opencdc.Record, error) {
 	sdk.Logger(ctx).Debug().Msg("Reading a record from ClickHouse Source...")
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if s.iterator == nil {
+		return opencdc.Record{}, errNotOpen
+	}
 
 	hasNext, err := s.iterator.HasNext(ctx)
 	if err != nil {
@@ -119,8 +131,13 @@ func (s *Source) Ack(ctx context.Context, position opencdc.Position) error {
 func (s *Source) Teardown(ctx context.Context) error {
 	sdk.Logger(ctx).Info().Msg("Tearing down the ClickHouse Source")
 
-	if s.iterator != nil {
-		if err := s.iterator.Stop(); err != nil {
+	s.mu.Lock()
+	it := s.iterator
+	s.iterator = nil
+	s.mu.Unlock()
+
+	if it != nil {
+		if err := it.Stop(); err != nil {
 			return fmt.Errorf("stop iterator: %w", err)
 		}
 	}

@@ -18,11 +18,11 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"os"
 	"sync/atomic"
 	"testing"
 
 	"github.com/conduitio-labs/conduit-connector-clickhouse/config"
+	"github.com/conduitio-labs/conduit-connector-clickhouse/test"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/google/uuid"
@@ -33,8 +33,6 @@ import (
 const (
 	// driverName is a database driver name.
 	driverName = "clickhouse"
-	// envNameURL is a ClickHouse url environment name.
-	envNameURL = "CLICKHOUSE_URL"
 	// metadataFieldTable is a name of a record metadata field that stores a ClickHouse table name.
 	metadataFieldTable = "clickhouse.table"
 )
@@ -66,13 +64,20 @@ func (d *driver) GenerateRecord(_ *testing.T, operation opencdc.Operation) openc
 
 func TestAcceptance(t *testing.T) {
 	cfg := prepareConfig(t)
+	// The destination rejects parameters it does not declare, so it gets only
+	// the ones it has.
+	destCfg := map[string]string{
+		config.URL:        cfg[config.URL],
+		config.Table:      cfg[config.Table],
+		config.KeyColumns: cfg[config.KeyColumns],
+	}
 
 	sdk.AcceptanceTest(t, &driver{
 		ConfigurableAcceptanceTestDriver: sdk.ConfigurableAcceptanceTestDriver{
 			Config: sdk.ConfigurableAcceptanceTestDriverConfig{
 				Connector:         Connector,
 				SourceConfig:      cfg,
-				DestinationConfig: cfg,
+				DestinationConfig: destCfg,
 				BeforeTest: func(t *testing.T) {
 					is := is.New(t)
 					err := createTable(cfg[config.URL], cfg[config.Table])
@@ -91,12 +96,7 @@ func TestAcceptance(t *testing.T) {
 // prepareConfig receives the connection URL from the environment variable
 // and prepares configuration map.
 func prepareConfig(t *testing.T) map[string]string {
-	url := os.Getenv(envNameURL)
-	if url == "" {
-		t.Skipf("%s env var must be set", envNameURL)
-
-		return nil
-	}
+	url := test.URL(t)
 
 	return map[string]string{
 		config.URL:            url,

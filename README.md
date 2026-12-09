@@ -5,12 +5,13 @@
 ClickHouse connector is one of [Conduit](https://github.com/ConduitIO/conduit) plugins. It provides both, a Source and a
 Destination ClickHouse connectors.
 
-Connector uses [Golang SQL database driver](https://github.com/ClickHouse/clickhouse-go) for Yandex ClickHouse.
+Connector uses the [ClickHouse Go driver](https://github.com/ClickHouse/clickhouse-go).
 
 ## Prerequisites
 
-- [Go](https://go.dev/) 1.21
-- (optional) [golangci-lint](https://github.com/golangci/golangci-lint) 1.55.2
+- [Go](https://go.dev/) 1.26
+- Docker, for the tests (they run against a real ClickHouse server)
+- (optional) [golangci-lint](https://github.com/golangci/golangci-lint)
 
 ## How to build it
 
@@ -18,8 +19,16 @@ Run `make build`.
 
 ## Testing
 
-Run `make test` to run all unit and integration tests. To run the integration test, set the ClickHouse database URL to
-the environment variables as an `CLICKHOUSE_URL`.
+The acceptance suite and the integration tests run against a real ClickHouse server (`clickhouse/clickhouse-server`),
+not a fake. Run `make up` to start one with docker compose, then `make test`. `make test` reads the server URL from
+`CLICKHOUSE_URL` (default `clickhouse://default:password@localhost:9000/default`, the compose server). A test that needs
+the server fails when `CLICKHOUSE_URL` is unset; set `CLICKHOUSE_SKIP_REAL=1` to skip those tests explicitly. `make down`
+removes the server. CI runs the same image as a service container.
+
+`GraphiteMergeTree` is not exercised: it needs a `graphite_rollup` element in the server configuration.
+
+What can happen to ClickHouse while Conduit is not looking, and what the connector does about it, is catalogued in
+[docs/external-state.md](docs/external-state.md).
 
 ## Source
 

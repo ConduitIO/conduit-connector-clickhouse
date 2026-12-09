@@ -19,23 +19,21 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/conduitio-labs/conduit-connector-clickhouse/codes"
 	"github.com/conduitio-labs/conduit-connector-clickhouse/config"
+	"github.com/conduitio-labs/conduit-connector-clickhouse/test"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/google/uuid"
 	"github.com/jmoiron/sqlx"
 	"github.com/matryer/is"
 )
-
-// envNameURL is a ClickHouse url environment name.
-const envNameURL = "CLICKHOUSE_URL"
 
 func TestSource_Read_tableDoesNotExist(t *testing.T) {
 	var (
@@ -55,11 +53,11 @@ func TestSource_Read_tableDoesNotExist(t *testing.T) {
 
 	src := NewSource()
 
-	err = src.Configure(ctx, cfg)
+	err = test.ConfigureSource(ctx, src, cfg)
 	is.NoErr(err)
 
 	err = src.Open(ctx, nil)
-	is.True(strings.Contains(err.Error(), "new iterator: get latest snapshot value"))
+	is.Equal(codes.Of(err), codes.TableNotFound)
 
 	cancel()
 }
@@ -90,14 +88,13 @@ func TestSource_Read_tableHasNoData(t *testing.T) {
 
 	src := NewSource()
 
-	err = src.Configure(ctx, cfg)
+	err = test.ConfigureSource(ctx, src, cfg)
 	is.NoErr(err)
 
 	err = src.Open(ctx, nil)
 	is.NoErr(err)
 
-	_, err = src.Read(ctx)
-	is.Equal(err, sdk.ErrBackoffRetry)
+	readsNothing(t, src)
 
 	cancel()
 
@@ -166,8 +163,8 @@ func TestSource_Read_checkTypes(t *testing.T) {
 		want.UUIDType,
 		want.DateType,
 		want.DatetimeType,
-		clickhouse.ArraySet{want.ArrayIntType},
-		clickhouse.ArraySet{want.ArrayStringType},
+		want.ArrayIntType,
+		want.ArrayStringType,
 		want.MapType)
 	is.NoErr(err)
 
@@ -176,7 +173,7 @@ func TestSource_Read_checkTypes(t *testing.T) {
 
 	src := NewSource()
 
-	err = src.Configure(ctx, cfg)
+	err = test.ConfigureSource(ctx, src, cfg)
 	is.NoErr(err)
 
 	err = src.Open(ctx, nil)
@@ -278,26 +275,8 @@ func TestSource_Read_checkEngines(t *testing.T) {
     		Version		UInt8
 		) ENGINE VersionedCollapsingMergeTree(Sign, Version) PRIMARY KEY Int32Type;`,
 		},
-		// to run this test case add to the clickhouse server config next lines:
-		// <graphite_rollup>
-		//   <path_column_name>Path</path_column_name>
-		//   <time_column_name>Time</time_column_name>
-		//   <value_column_name>Value</value_column_name>
-		//   <version_column_name>Version</version_column_name>
-		// </graphite_rollup>
-		{
-			name:  "graphite_merge_tree",
-			table: fmt.Sprintf("%s_GraphiteMergeTree", cfg[config.Table]),
-			createQuery: `CREATE TABLE %s
-		(
-			Int32Type	Int32,
-			StringType	String,
-			Path		String,
-			Time		DateTime,
-			Value		Int64,
-			Version		Int32
-		) ENGINE GraphiteMergeTree('graphite_rollup') PRIMARY KEY Int32Type;`,
-		},
+		// GraphiteMergeTree is not exercised: it needs a graphite_rollup element
+		// in the server configuration, which the compose and CI servers do not have.
 		{
 			name:  "tiny_log",
 			table: fmt.Sprintf("%s_TinyLog", cfg[config.Table]),
@@ -362,7 +341,7 @@ func TestSource_Read_checkEngines(t *testing.T) {
 
 			src := NewSource()
 
-			err = src.Configure(ctx, cfg)
+			err = test.ConfigureSource(ctx, src, cfg)
 			is.NoErr(err)
 
 			err = src.Open(ctx, nil)
@@ -425,7 +404,7 @@ func TestSource_Read_keyColumnsFromConfig(t *testing.T) {
 
 	src := NewSource()
 
-	err = src.Configure(ctx, cfg)
+	err = test.ConfigureSource(ctx, src, cfg)
 	is.NoErr(err)
 
 	err = src.Open(ctx, nil)
@@ -479,7 +458,7 @@ func TestSource_Read_keyColumnsFromTableMetadata(t *testing.T) {
 
 	src := NewSource()
 
-	err = src.Configure(ctx, cfg)
+	err = test.ConfigureSource(ctx, src, cfg)
 	is.NoErr(err)
 
 	err = src.Open(ctx, nil)
@@ -532,7 +511,7 @@ func TestSource_Read_keyColumnsFromOrderingColumn(t *testing.T) {
 
 	src := NewSource()
 
-	err = src.Configure(ctx, cfg)
+	err = test.ConfigureSource(ctx, src, cfg)
 	is.NoErr(err)
 
 	err = src.Open(ctx, nil)
@@ -589,14 +568,13 @@ func TestSource_Read_snapshotIsFalse(t *testing.T) {
 
 	src := NewSource()
 
-	err = src.Configure(ctx, cfg)
+	err = test.ConfigureSource(ctx, src, cfg)
 	is.NoErr(err)
 
 	err = src.Open(ctx, nil)
 	is.NoErr(err)
 
-	_, err = src.Read(ctx)
-	is.Equal(err, sdk.ErrBackoffRetry)
+	readsNothing(t, src)
 
 	// insert an additional row
 	_, err = db.Exec(fmt.Sprintf("INSERT INTO %s VALUES (20, 30)", cfg[config.Table]))
@@ -606,8 +584,7 @@ func TestSource_Read_snapshotIsFalse(t *testing.T) {
 	is.NoErr(err)
 	is.Equal(record.Key, opencdc.StructuredData(map[string]interface{}{"Int32Type1": int32(30)}))
 
-	_, err = src.Read(ctx)
-	is.Equal(err, sdk.ErrBackoffRetry)
+	readsNothing(t, src)
 
 	cancel()
 
@@ -616,14 +593,7 @@ func TestSource_Read_snapshotIsFalse(t *testing.T) {
 }
 
 func getURL(t *testing.T) string {
-	url := os.Getenv(envNameURL)
-	if url == "" {
-		t.Skipf("%s env var must be set", envNameURL)
-
-		return ""
-	}
-
-	return url
+	return test.URL(t)
 }
 
 func prepareConfig(t *testing.T, keyColumns []string, orderingColumn string) map[string]string {
@@ -675,4 +645,19 @@ func randString(n int) string {
 	rand.Read(b) //nolint:errcheck // does not actually fail
 
 	return hex.EncodeToString(b)
+}
+
+// readsNothing asserts that Read finds no record: with SDK v0.18.1 a source
+// that has nothing to read does not return, it retries with backoff until
+// the context ends.
+func readsNothing(t *testing.T, src sdk.Source) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	rec, err := src.Read(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Read returned %v, %v; want no record and context.DeadlineExceeded", rec, err)
+	}
 }

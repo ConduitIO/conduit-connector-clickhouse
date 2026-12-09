@@ -21,7 +21,7 @@ import (
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
-	"github.com/conduitio-labs/conduit-connector-clickhouse/config"
+	"github.com/conduitio-labs/conduit-connector-clickhouse/internal/tableinfo"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/huandu/go-sqlbuilder"
@@ -48,8 +48,18 @@ type Iterator struct {
 	batchSize int
 }
 
+// Params are the settings of the iterator.
+type Params struct {
+	URL            string
+	Table          string
+	KeyColumns     []string
+	OrderingColumn string
+	Snapshot       bool
+	BatchSize      int
+}
+
 // New creates a new instance of the iterator.
-func New(ctx context.Context, driverName string, pos *Position, config config.SourceConfig) (*Iterator, error) {
+func New(ctx context.Context, driverName string, pos *Position, config Params) (*Iterator, error) {
 	var err error
 
 	iterator := &Iterator{
@@ -65,6 +75,17 @@ func New(ctx context.Context, driverName string, pos *Position, config config.So
 		return nil, fmt.Errorf("open db connection: %w", err)
 	}
 
+	options, err := clickhouse.ParseDSN(config.URL)
+	if err != nil {
+		return nil, fmt.Errorf("parse dsn: %w", err)
+	}
+
+	if _, err = tableinfo.Engine(ctx, iterator.db, options.Auth.Database, config.Table); err != nil {
+		_ = iterator.db.Close()
+
+		return nil, err
+	}
+
 	if iterator.position.LastProcessedValue == nil {
 		latestSnapshotValue, latestValErr := iterator.latestSnapshotValue(ctx)
 		if latestValErr != nil {
@@ -78,11 +99,6 @@ func New(ctx context.Context, driverName string, pos *Position, config config.So
 			// set the LastProcessedValue to skip a snapshot of the entire table
 			iterator.position.LastProcessedValue = latestSnapshotValue
 		}
-	}
-
-	options, err := clickhouse.ParseDSN(config.URL)
-	if err != nil {
-		return nil, fmt.Errorf("parse dsn: %w", err)
 	}
 
 	err = iterator.populateKeyColumns(ctx, options.Auth.Database)
@@ -279,15 +295,17 @@ func (iter *Iterator) populateKeyColumns(ctx context.Context, database string) e
 func (iter *Iterator) latestSnapshotValue(ctx context.Context) (any, error) {
 	var latestSnapshotValue any
 
-	query := sqlbuilder.NewSelectBuilder().
+	// Build, not String: Limit is a placeholder in go-sqlbuilder, and String
+	// leaves a bare "?" in the statement (ClickHouse: Syntax error).
+	query, args := sqlbuilder.NewSelectBuilder().
 		Select(iter.orderingColumn).
 		From(iter.table).
 		OrderBy(iter.orderingColumn).Desc().
 		Limit(1).
-		String()
+		Build()
 
 	//nolint:sqlclosecheck // false positive, see: https://github.com/ryanrolds/sqlclosecheck/issues/35
-	rows, err := iter.db.QueryxContext(ctx, query)
+	rows, err := iter.db.QueryxContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("execute select latest snapshot value query %q: %w", query, err)
 	}
