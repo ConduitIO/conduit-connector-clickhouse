@@ -32,28 +32,67 @@ What can happen to ClickHouse while Conduit is not looking, and what the connect
 
 ## Source
 
-The ClickHouse Source Connector allows you to move data from the ClickHouse table to Conduit Destination connectors.
+The ClickHouse Source reads a table as an **append-only tail**: it reads the rows that exist when it starts (the
+snapshot), then every row that is inserted afterwards. It does **not** capture updates or deletes of rows it has already
+read; an updated `ReplacingMergeTree` row appears only if the application inserts it again, as a new `create` record.
+(Earlier versions called this mode "CDC"; it is not change data capture.)
 
-It supports all engines of the [MergeTree](https://clickhouse.com/docs/en/engines/table-engines/#mergetree)
+It reads engines of the [MergeTree](https://clickhouse.com/docs/en/engines/table-engines/#mergetree)
 and [Log](https://clickhouse.com/docs/en/engines/table-engines/#log) families.
 
-The iterator selects existing rows from the selected table in batches with ordering and where claus:
+### The ordering guarantee you must declare
+
+The source reads in `(orderingColumn, key columns)` order and remembers the last row it handed out. A row inserted
+**with an ordering value at or below a value the source has already read is never read**, and nothing in ClickHouse lets
+the connector see that happen (deletes, TTL and merges mask any check). So the source refuses to start until you declare
+the guarantee:
+
+```yaml
+orderingColumn: id
+ordering.guarantee: insert-monotonic
+```
+
+`insert-monotonic` means: every row that appears in the table has an ordering value strictly greater than every value this
+source has read, including after deletes, TTL and truncation. A wrong declaration is yours. Tables that cannot give it
+(late inserts, replica lag, a `DateTime` that two inserts can share, a sequence reset) are not tables this source can read;
+use a source that reads the change log instead. Without the declaration `Open` fails with
+`CLICKHOUSE_SOURCE_ORDERING_UNDECLARED`.
+
+What the source checks at Open: the ordering and key columns exist and are not `Nullable`; and it logs a warning when the
+ordering column is not the leading column of the sorting key (every poll then sorts the table). While running, an empty
+poll also checks that the table still has rows at or above the cursor: if it has rows and all of them are below it, the
+table was truncated, recreated or restored and the source stops with `CLICKHOUSE_SOURCE_REWOUND` (checked at most every
+30 seconds; a table with no rows cannot be told apart from an emptied one).
 
 ```
-SELECT {{config.columns}}
-FROM {{config.table}}
-WHERE {{config.orderingColumn}} > {{position}}
-ORDER BY {{config.orderingColumn}};
+SELECT *
+FROM {{table}}
+WHERE ({{orderingColumn}}, {{key columns}}, hash(row)) >= (last ordering, last keys, last hash)
+ORDER BY {{orderingColumn}}, {{key columns}}, hash(row)
+LIMIT {{batchSize}} + rows already handed out that are identical to the last one;
 ```
 
-### CDC
-
-When all existing data has been read, the connector will only detect new rows.
+Rows that tie on the ordering value are told apart by the key columns, and rows that also tie on the key columns
+(a `MergeTree` table keeps both rows after a destination redelivered a record in `plain` mode, and a primary key is not
+unique) by a hash of the whole row. Rows identical in every column are counted: a restart skips as many of them as were
+handed out before. So a tie that spans a batch boundary or a restart is read in full, and no row is skipped because it
+looks like another one.
 
 ### Position
 
-The position contains the `orderingColumn` value of the last processed row. This value is used in the where clause of
-the SELECT query.
+The position holds the cursor: the ordering value and the key values of the last row, each with its ClickHouse type and
+its text as `toString` prints it, the hash of that row and how many identical rows were handed out, and the end of the
+snapshot while it runs. It also records **which columns the row hash covers** (name and type), and the `orderingColumn`
+and key columns it was written for. A column added to the table later is not part of the hash, so adding a column
+between a stop and a restart changes nothing. A hashed column that was dropped or changed type, or a changed
+`orderingColumn` or `keyColumns`, makes the stored hashes meaningless: `Open` fails with `CLICKHOUSE_POSITION_MISMATCH`
+and the position must be reset. Nothing is a JSON number, so `UInt64` and
+`Int64` above 2^53 and `DateTime64` keep every digit. It has a version field.
+
+Positions written by earlier versions (`{"lastProcessedValue": ...}`) are read and resumed with the ordering value
+**inclusive**: rows that tie with the last value are read again (at-least-once) instead of skipped. A version 1 number
+above 2^53 had been through a float64 and is refused with `CLICKHOUSE_POSITION_UNSUPPORTED`; reset the position to read the
+table again. Downgrading to a connector that does not know the new position is not supported.
 
 ### Table Name
 
@@ -62,20 +101,21 @@ configuration.
 
 ### Configuration Options
 
-| name             | description                                                                                                                                                         | required | example                                        |
-|------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------|----------|------------------------------------------------|
-| `url`            | [DSN](https://github.com/ClickHouse/clickhouse-go#dsn) to connect to the database.                                                                                  | **true** | `http://username:password@host1:8123/database` |
-| `table`          | Name of the table that the connector should read.                                                                                                                   | **true** | `table_name`                                   |
-| `orderingColumn` | Column name that the connector will use for ordering rows. Column must contain unique values and suitable for sorting, otherwise the snapshot won't work correctly. | **true** | `id`                                           |
-| `snapshot`       | whether to take a snapshot of the entire table before starting CDC mode or not. The default is `true`.                                                              | false    | `false`, `true`                                |
-| `keyColumns`     | Comma-separated list of column names to build the `opencdc.Record.Key`. See more: [key handling](#key-handling).                                                    | false    | `id,name`                                      |
-| `batchSize`      | Size of rows batch. Min is 1 and max is 100000. The default is 1000.                                                                                                | false    | `100`                                          |
+| name                 | description                                                                                                         | required | example                                        |
+|----------------------|---------------------------------------------------------------------------------------------------------------------|----------|------------------------------------------------|
+| `url`                | [DSN](https://github.com/ClickHouse/clickhouse-go#dsn) to connect to the database.                                  | **true** | `clickhouse://username:password@host1:9000/database` |
+| `table`              | Name of the table that the connector should read.                                                                   | **true** | `table_name`                                   |
+| `orderingColumn`     | Column the connector orders by. Must not be `Nullable`. See the guarantee above.                                    | **true** | `id`                                           |
+| `ordering.guarantee` | The declaration `insert-monotonic`. Without it the source does not start.                                           | **true** | `insert-monotonic`                             |
+| `snapshot`           | whether to read the rows that exist at start before the tail. The default is `true`.                                | false    | `false`, `true`                                |
+| `keyColumns`         | Comma-separated list of column names to build the `opencdc.Record.Key` and to break ordering ties. See [key handling](#key-handling). | false    | `id,name`                                      |
+| `batchSize`          | Size of rows batch. Min is 1 and max is 100000. The default is 1000.                                                | false    | `100`                                          |
 
 #### Key handling
 
 The `keyColumns` is an optional field. If the field is empty, the system makes a request to the database and uses the
-received list of primary keys of the specified table. If the table does not contain primary keys, the system uses the
-value of the `orderingColumn` field as the `keyColumns` value.
+received list of primary key columns of the specified table (in order). If the table does not contain primary keys, the
+system uses the value of the `orderingColumn` field as the `keyColumns` value. The key columns must not be `Nullable`.
 
 ## Destination
 

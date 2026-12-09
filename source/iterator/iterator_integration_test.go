@@ -1,0 +1,578 @@
+// Copyright © 2026 Meroxa, Inc. & Yalantis
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package iterator
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/conduitio-labs/conduit-connector-clickhouse/codes"
+	"github.com/conduitio-labs/conduit-connector-clickhouse/test"
+	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/jmoiron/sqlx"
+)
+
+type env struct {
+	t   *testing.T
+	url string
+	db  *sqlx.DB
+}
+
+func newEnv(t *testing.T) *env {
+	t.Helper()
+
+	url := test.URL(t)
+
+	db, err := sqlx.Open("clickhouse", url)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = db.Close() })
+
+	return &env{t: t, url: url, db: db}
+}
+
+func (e *env) table(ddl string) string {
+	e.t.Helper()
+
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	name := "CONDUIT_SRC_IT_" + hex.EncodeToString(b)
+
+	if _, err := e.db.Exec(fmt.Sprintf(ddl, name)); err != nil {
+		e.t.Fatalf("create table: %v", err)
+	}
+
+	e.t.Cleanup(func() { _, _ = e.db.Exec("DROP TABLE IF EXISTS " + name + " SYNC") })
+
+	return name
+}
+
+func (e *env) exec(query string, args ...any) {
+	e.t.Helper()
+
+	if _, err := e.db.Exec(query, args...); err != nil {
+		e.t.Fatalf("%s: %v", query, err)
+	}
+}
+
+func (e *env) params(table string) Params {
+	return Params{
+		URL: e.url, Table: table, OrderingColumn: "ts", KeyColumns: []string{"id"}, Snapshot: true, BatchSize: 2,
+		Guarantee: GuaranteeInsertMonotonic, RewindCheckInterval: -1,
+	}
+}
+
+func (e *env) open(p Params, pos opencdc.Position) (*Iterator, error) {
+	e.t.Helper()
+
+	parsed, err := ParseSDKPosition(pos)
+	if err != nil {
+		return nil, err
+	}
+
+	it, err := New(context.Background(), "clickhouse", parsed, p)
+	if err != nil {
+		return nil, err
+	}
+
+	e.t.Cleanup(func() { _ = it.Stop() })
+
+	return it, nil
+}
+
+// readN reads up to n records; it returns what it got when the table has no
+// more.
+func readN(t *testing.T, it *Iterator, n int) []opencdc.Record {
+	t.Helper()
+
+	var out []opencdc.Record
+
+	for len(out) < n {
+		ok, err := it.HasNext(context.Background())
+		if err != nil {
+			t.Fatalf("HasNext: %v", err)
+		}
+
+		if !ok {
+			return out
+		}
+
+		rec, err := it.Next(context.Background())
+		if err != nil {
+			t.Fatalf("Next: %v", err)
+		}
+
+		out = append(out, rec)
+	}
+
+	return out
+}
+
+func ids(t *testing.T, recs []opencdc.Record) []int {
+	t.Helper()
+
+	out := make([]int, len(recs))
+
+	for i, r := range recs {
+		var row struct {
+			ID int `json:"id"`
+		}
+
+		if err := json.Unmarshal(r.Payload.After.Bytes(), &row); err != nil {
+			t.Fatal(err)
+		}
+
+		out[i] = row.ID
+	}
+
+	return out
+}
+
+const tieDDL = `CREATE TABLE %s (ts UInt64, id Int32, v String) ENGINE = MergeTree ORDER BY (ts, id)`
+
+// Rows that share the ordering value are all read, across batch boundaries
+// and across a restart in the middle of the tie. The old cursor
+// (`ordering > last`) skipped the rest of a tie at the first batch boundary.
+func TestSourceResume_TiedOrdering(t *testing.T) {
+	e := newEnv(t)
+	table := e.table(tieDDL)
+
+	for id := 1; id <= 5; id++ {
+		e.exec(fmt.Sprintf("INSERT INTO %s VALUES (7, %d, 'x')", table, id)) // all five tie on ts
+	}
+
+	it, err := e.open(e.params(table), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recs := readN(t, it, 10)
+	if got := ids(t, recs); fmt.Sprint(got) != "[1 2 3 4 5]" {
+		t.Fatalf("read %v, want [1 2 3 4 5] (batch size 2, every row ties)", got)
+	}
+
+	// Restart after the third record: the position sits in the middle of the tie.
+	it2, err := e.open(e.params(table), recs[2].Position)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := ids(t, readN(t, it2, 10)); fmt.Sprint(got) != "[4 5]" {
+		t.Fatalf("resumed after the third record: read %v, want [4 5]", got)
+	}
+
+	// Tail: rows inserted later with a larger ordering value arrive, ties included.
+	e.exec(fmt.Sprintf("INSERT INTO %s VALUES (8, 6, 'x'), (8, 7, 'x'), (8, 8, 'x')", table))
+
+	if got := ids(t, readN(t, it2, 10)); fmt.Sprint(got) != "[6 7 8]" {
+		t.Fatalf("tail read %v, want [6 7 8]", got)
+	}
+}
+
+// UInt64 and Int64 above 2^53 and DateTime64 survive the position: after a
+// restart the next row is the next row, not a skipped or repeated one.
+func TestSourcePosition_TypedRoundTrip(t *testing.T) {
+	e := newEnv(t)
+	table := e.table(`CREATE TABLE %s (ts UInt64, id Int64, v String) ENGINE = MergeTree ORDER BY (ts, id)`)
+
+	const (
+		base = uint64(18446744073709551000)
+		big  = int64(9007199254740993) // 2^53 + 1
+	)
+
+	for i := range 4 {
+		ts, id := base+uint64(i)/2, big+int64(i)
+
+		e.exec(fmt.Sprintf("INSERT INTO %s VALUES (%d, %d, 'x')", table, ts, id))
+	}
+
+	p := e.params(table)
+	p.KeyColumns = []string{"id"}
+
+	it, err := e.open(p, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recs := readN(t, it, 4)
+	if len(recs) != 4 {
+		t.Fatalf("read %d records, want 4", len(recs))
+	}
+
+	// Resume after each record: exactly the rest is read.
+	for i := range recs {
+		it2, err := e.open(p, recs[i].Position)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if got := len(readN(t, it2, 10)); got != 3-i {
+			t.Fatalf("resumed after record %d: read %d records, want %d", i, got, 3-i)
+		}
+	}
+
+	var pos Position
+	if err := json.Unmarshal(recs[3].Position, &pos); err != nil {
+		t.Fatal(err)
+	}
+
+	if pos.Cursor.Ordering.Value != fmt.Sprint(base+1) || pos.Cursor.Keys[0].Value != fmt.Sprint(big+3) {
+		t.Fatalf("position holds %+v, want ordering %d and key %d as exact text", pos.Cursor, base+1, big+3)
+	}
+}
+
+func TestSourcePosition_DateTime64Ordering(t *testing.T) {
+	e := newEnv(t)
+	table := e.table(`CREATE TABLE %s (ts DateTime64(6, 'UTC'), id Int32, v String) ENGINE = MergeTree ORDER BY (ts, id)`)
+
+	// Two rows a microsecond apart: a float or an RFC 3339 string round trip
+	// that rounds to the millisecond would merge or reorder them.
+	e.exec(fmt.Sprintf("INSERT INTO %s VALUES ('2024-01-01 10:00:00.000001', 1, 'a'), ('2024-01-01 10:00:00.000002', 2, 'b'), "+ //nolint:lll // message text
+		"('2024-01-01 10:00:00.000003', 3, 'c')", table))
+
+	it, err := e.open(e.params(table), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recs := readN(t, it, 3)
+
+	it2, err := e.open(e.params(table), recs[0].Position)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := ids(t, readN(t, it2, 10)); fmt.Sprint(got) != "[2 3]" {
+		t.Fatalf("resumed after the first row: read %v, want [2 3]", got)
+	}
+}
+
+func TestSourceExternalState_OrderingUndeclaredRefused(t *testing.T) {
+	e := newEnv(t)
+	table := e.table(tieDDL)
+
+	p := e.params(table)
+	p.Guarantee = ""
+
+	_, err := e.open(p, nil)
+	if codes.Of(err) != codes.SourceOrderingUndeclared {
+		t.Fatalf("Open without the declaration: %v", err)
+	}
+}
+
+func TestSource_NullableOrderingRefused(t *testing.T) {
+	e := newEnv(t)
+	table := e.table(`CREATE TABLE %s (ts Nullable(UInt64), id Int32) ENGINE = MergeTree ORDER BY id SETTINGS allow_nullable_key = 1`) //nolint:lll // message text
+
+	_, err := e.open(e.params(table), nil)
+	if codes.Of(err) != codes.ConfigInvalid {
+		t.Fatalf("Nullable ordering column: %v", err)
+	}
+
+	p := e.params(table)
+	p.OrderingColumn = "nope"
+
+	_, err = e.open(p, nil)
+	if codes.Of(err) != codes.ConfigInvalid {
+		t.Fatalf("unknown ordering column: %v", err)
+	}
+}
+
+// A table truncated or recreated while the source runs puts every row below
+// the cursor; the source stops instead of skipping the new rows.
+func TestSourceExternalState_TableTruncated(t *testing.T) {
+	e := newEnv(t)
+	table := e.table(tieDDL)
+
+	e.exec(fmt.Sprintf("INSERT INTO %s VALUES (100, 1, 'x'), (101, 2, 'x')", table))
+
+	it, err := e.open(e.params(table), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := len(readN(t, it, 10)); got != 2 {
+		t.Fatalf("read %d, want 2", got)
+	}
+
+	e.exec("TRUNCATE TABLE " + table)
+	e.exec(fmt.Sprintf("INSERT INTO %s VALUES (1, 10, 'new')", table)) // below the cursor
+
+	_, err = it.HasNext(context.Background())
+	if codes.Of(err) != codes.SourceRewound {
+		t.Fatalf("HasNext after truncate: %v", err)
+	}
+}
+
+// A late insert below the cursor is not read, and the source says so only
+// where it can see it (a table whose rows are all below the cursor). This
+// test pins the limitation so it stays visible: the declaration is the
+// operator's, the connector cannot detect a violation soundly.
+func TestSourceExternalState_LateRowNotClaimedDetected(t *testing.T) {
+	e := newEnv(t)
+	table := e.table(tieDDL)
+
+	e.exec(fmt.Sprintf("INSERT INTO %s VALUES (100, 1, 'x')", table))
+
+	it, err := e.open(e.params(table), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := len(readN(t, it, 10)); got != 1 {
+		t.Fatalf("read %d, want 1", got)
+	}
+
+	e.exec(fmt.Sprintf("INSERT INTO %s VALUES (50, 2, 'late')", table)) // violates the declaration
+
+	ok, err := it.HasNext(context.Background())
+	if err != nil || ok {
+		t.Fatalf("HasNext = %v, %v: the late row is skipped without an error (row 1 is still at or above the cursor)", ok, err) //nolint:lll // message text
+	}
+}
+
+// A version 1 position resumes without skipping: rows that tie with the last
+// value are read again.
+func TestSourceResume_LegacyPosition(t *testing.T) {
+	e := newEnv(t)
+	table := e.table(tieDDL)
+
+	for id := 1; id <= 3; id++ {
+		e.exec(fmt.Sprintf("INSERT INTO %s VALUES (7, %d, 'x')", table, id))
+	}
+
+	e.exec(fmt.Sprintf("INSERT INTO %s VALUES (8, 4, 'x')", table))
+
+	it, err := e.open(e.params(table), opencdc.Position(`{"lastProcessedValue":7,"latestSnapshotValue":null}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := ids(t, readN(t, it, 10))
+	if fmt.Sprint(got) != "[1 2 3 4]" {
+		t.Fatalf("read %v from a version 1 position at ordering 7, want [1 2 3 4] (at-least-once, no skip)", got)
+	}
+
+	// A number a float64 cannot hold exactly is refused.
+	_, err = e.open(e.params(table), opencdc.Position(`{"lastProcessedValue":1.8446744073709552e19}`))
+	if codes.Of(err) != codes.PositionUnsupported {
+		t.Fatalf("version 1 position above 2^53: %v", err)
+	}
+}
+
+// Every poll closes its result set: the connection pool does not fill up.
+func TestSource_ClosesResultSets(t *testing.T) {
+	e := newEnv(t)
+	table := e.table(tieDDL)
+
+	for id := 1; id <= 30; id++ {
+		e.exec(fmt.Sprintf("INSERT INTO %s VALUES (%d, %d, 'x')", table, id, id))
+	}
+
+	it, err := e.open(e.params(table), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := len(readN(t, it, 100)); got != 30 {
+		t.Fatalf("read %d, want 30", got)
+	}
+
+	for range 20 { // empty polls
+		if ok, err := it.HasNext(context.Background()); err != nil || ok {
+			t.Fatalf("HasNext = %v, %v", ok, err)
+		}
+	}
+
+	if in := it.db.Stats().InUse; in > 1 {
+		t.Fatalf("%d connections in use after polling, want at most 1", in)
+	}
+}
+
+// Rows identical on the ordering and key columns, and even identical in every
+// column, are all read, across batches and restarts. A plain MergeTree table
+// holds such rows after a destination redelivery (write.mode plain), and a
+// cursor on (ordering, keys) alone skipped all but the first of them.
+func TestSourceResume_RowsIdenticalOnTheCursorColumns(t *testing.T) {
+	e := newEnv(t)
+	table := e.table(tieDDL)
+
+	// ts=7,id=1 four times (identical rows), ts=7,id=1 with another v twice,
+	// ts=7,id=2 once, ts=8,id=3 once.
+	e.exec(fmt.Sprintf("INSERT INTO %s VALUES (7, 1, 'a'), (7, 1, 'a'), (7, 1, 'a'), (7, 1, 'a'), "+
+		"(7, 1, 'b'), (7, 1, 'b'), (7, 2, 'c'), (8, 3, 'd')", table))
+
+	const total = 8
+
+	it, err := e.open(e.params(table), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recs := readN(t, it, 20)
+	if len(recs) != total {
+		t.Fatalf("read %d rows, want %d: rows identical on (ordering, key) were skipped", len(recs), total)
+	}
+
+	// Resuming after record i delivers exactly the rest.
+	for i := range recs {
+		it2, err := e.open(e.params(table), recs[i].Position)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if got := len(readN(t, it2, 20)); got != total-1-i {
+			t.Fatalf("resumed after record %d: read %d rows, want %d", i, got, total-1-i)
+		}
+	}
+
+	// A tail that starts at the end does not re-read the identical rows, and
+	// reads the ones that arrive.
+	p := e.params(table)
+	p.Snapshot = false
+
+	tail, err := e.open(p, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := len(readN(t, tail, 20)); got != 0 {
+		t.Fatalf("tail read %d rows at start, want 0", got)
+	}
+
+	e.exec(fmt.Sprintf("INSERT INTO %s VALUES (9, 4, 'e'), (9, 4, 'e')", table))
+
+	if got := len(readN(t, tail, 20)); got != 2 {
+		t.Fatalf("tail read %d rows, want 2", got)
+	}
+}
+
+// ADD COLUMN between a stop and a restart must not change which rows come
+// next. The row hash used to cover every column of the moment, so every
+// hash changed when a column appeared and the restart skipped the rows whose
+// new hash sorted before the old one (11 of 40 in the reviewer's run).
+func TestSourceResume_AddColumnWhileStopped(t *testing.T) {
+	e := newEnv(t)
+	table := e.table(tieDDL)
+
+	// 40 rows that tie on (ts, id) and differ only in v: the hash orders them.
+	values := make([]string, 40)
+	for i := range values {
+		values[i] = fmt.Sprintf("(7, 1, 'row-%02d')", i)
+	}
+
+	e.exec(fmt.Sprintf("INSERT INTO %s VALUES %s", table, strings.Join(values, ", ")))
+
+	it, err := e.open(e.params(table), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	first := readN(t, it, 20)
+	if len(first) != 20 {
+		t.Fatalf("read %d, want 20", len(first))
+	}
+
+	e.exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN extra String DEFAULT 'x'", table))
+
+	it2, err := e.open(e.params(table), first[19].Position)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rest := readN(t, it2, 100)
+	if len(rest) != 20 {
+		t.Fatalf("resumed after ADD COLUMN: read %d rows, want the 20 that were not read yet", len(rest))
+	}
+
+	seen := map[string]bool{}
+
+	for _, r := range append(first, rest...) {
+		var row struct {
+			V string `json:"v"`
+		}
+
+		if err := json.Unmarshal(r.Payload.After.Bytes(), &row); err != nil {
+			t.Fatal(err)
+		}
+
+		seen[row.V] = true
+	}
+
+	if len(seen) != 40 {
+		t.Fatalf("%d distinct rows over both runs, want 40", len(seen))
+	}
+}
+
+// What the hash covers is recorded in the position; a change that makes the old
+// hashes meaningless is refused at Open.
+func TestSourceExternalState_HashSpecMismatch(t *testing.T) {
+	setup := func(t *testing.T) (*env, string, opencdc.Position) {
+		e := newEnv(t)
+		table := e.table(tieDDL)
+		e.exec(fmt.Sprintf("INSERT INTO %s VALUES (7, 1, 'a'), (7, 1, 'b'), (8, 2, 'c')", table))
+
+		it, err := e.open(e.params(table), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return e, table, readN(t, it, 1)[0].Position
+	}
+
+	t.Run("hashed column dropped", func(t *testing.T) {
+		e, table, pos := setup(t)
+		e.exec(fmt.Sprintf("ALTER TABLE %s DROP COLUMN v", table))
+
+		if _, err := e.open(e.params(table), pos); codes.Of(err) != codes.PositionMismatch {
+			t.Fatalf("Open after DROP COLUMN: %v", err)
+		}
+	})
+
+	t.Run("hashed column changed type", func(t *testing.T) {
+		e, table, pos := setup(t)
+		e.exec(fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN v FixedString(8)", table))
+
+		if _, err := e.open(e.params(table), pos); codes.Of(err) != codes.PositionMismatch {
+			t.Fatalf("Open after MODIFY COLUMN: %v", err)
+		}
+	})
+
+	t.Run("keyColumns changed", func(t *testing.T) {
+		e, table, pos := setup(t)
+		p := e.params(table)
+		p.KeyColumns = []string{"id", "v"}
+
+		if _, err := e.open(p, pos); codes.Of(err) != codes.PositionMismatch {
+			t.Fatalf("Open with other keyColumns: %v", err)
+		}
+	})
+
+	t.Run("column added is safe", func(t *testing.T) {
+		e, table, pos := setup(t)
+		e.exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN extra String DEFAULT 'x'", table))
+
+		if _, err := e.open(e.params(table), pos); err != nil {
+			t.Fatalf("Open after ADD COLUMN: %v", err)
+		}
+	})
+}

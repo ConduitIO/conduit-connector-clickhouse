@@ -70,6 +70,8 @@ func (c Config) Database(_ context.Context) (string, error) {
 const (
 	// OrderingColumn is the source's configuration name of the ordering column.
 	OrderingColumn = "orderingColumn"
+	// OrderingGuarantee is the source's configuration name of the ordering declaration.
+	OrderingGuarantee = "ordering.guarantee"
 	// Snapshot is the source's configuration name of the snapshot switch.
 	Snapshot = "snapshot"
 	// BatchSize is the source's configuration name of the batch size.

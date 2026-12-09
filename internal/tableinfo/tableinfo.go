@@ -34,6 +34,8 @@ type Info struct {
 	// EngineFull is the engine with its arguments and clauses, for example
 	// `ReplacingMergeTree(version, is_deleted) ORDER BY id`.
 	EngineFull string
+	// SortingKey is the table's sorting key expression, for example `id, ts`.
+	SortingKey string
 }
 
 // Column is a row of system.columns.
@@ -55,8 +57,8 @@ const databaseIs = "database = if(? = '', currentDatabase(), ?)"
 func Describe(ctx context.Context, db *sqlx.DB, database, table string) (Info, error) {
 	var info Info
 
-	err := db.QueryRowxContext(ctx, "SELECT engine, engine_full FROM system.tables WHERE "+databaseIs+" AND name = ?",
-		database, database, table).Scan(&info.Engine, &info.EngineFull)
+	err := db.QueryRowxContext(ctx, "SELECT engine, engine_full, sorting_key FROM system.tables WHERE "+databaseIs+" AND name = ?", //nolint:lll // message text
+		database, database, table).Scan(&info.Engine, &info.EngineFull, &info.SortingKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Info{}, &codes.Error{
 			Code:  codes.TableNotFound,

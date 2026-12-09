@@ -80,6 +80,7 @@ func (s *Source) Open(ctx context.Context, position opencdc.Position) error {
 		OrderingColumn: s.config.OrderingColumn,
 		Snapshot:       s.config.Snapshot,
 		BatchSize:      s.config.BatchSize,
+		Guarantee:      s.config.OrderingGuarantee,
 	})
 	if err != nil {
 		return fmt.Errorf("new iterator: %w", err)
