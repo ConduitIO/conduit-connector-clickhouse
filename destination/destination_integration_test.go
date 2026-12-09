@@ -486,7 +486,7 @@ func getStringFieldByIntField(db *sqlx.DB, table string, id int) (string, error)
 // generates a random string of length n.
 func randString(n int) string {
 	b := make([]byte, n)
-	rand.Read(b) //nolint:errcheck // does not actually fail
+	rand.Read(b)
 
 	return hex.EncodeToString(b)
 }

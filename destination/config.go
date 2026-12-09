@@ -1,4 +1,4 @@
-// Copyright Â© 20[2-9]\d Meroxa, Inc. & Yalantis
+// Copyright © 2026 Meroxa, Inc. & Yalantis
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
