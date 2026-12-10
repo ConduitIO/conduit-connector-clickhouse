@@ -1,10 +1,10 @@
 module github.com/conduitio-labs/conduit-connector-clickhouse
 
-go 1.26.9
+go 1.26.11
 
 require (
 	github.com/ClickHouse/clickhouse-go/v2 v2.52.0
-	github.com/conduitio/conduit-commons v0.12.1
+	github.com/conduitio/conduit-commons v0.14.0
 	github.com/conduitio/conduit-connector-sdk v0.18.1
 	github.com/google/uuid v1.6.0
 	github.com/jmoiron/sqlx v1.4.0
