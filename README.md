@@ -92,7 +92,12 @@ and the position must be reset. Nothing is a JSON number, so `UInt64` and
 Positions written by earlier versions (`{"lastProcessedValue": ...}`) are read and resumed with the ordering value
 **inclusive**: rows that tie with the last value are read again (at-least-once) instead of skipped. A version 1 number
 above 2^53 had been through a float64 and is refused with `CLICKHOUSE_POSITION_UNSUPPORTED`; reset the position to read the
-table again. Downgrading to a connector that does not know the new position is not supported.
+table again. `make test-upgrade` checks this against v0.1.0 (positions taken mid-snapshot and during change capture).
+
+Downgrading is not supported. v0.1.1 cannot open on any server. v0.1.0 reads a version 2 position as an empty one and
+starts over: with `snapshot: true` it reads the whole table again (duplicates), with `snapshot: false` it starts at the
+newest row and skips everything in between. To go back to v0.1.0, stop the pipeline and reset its position, and choose
+`snapshot: true`.
 
 ### Table Name
 

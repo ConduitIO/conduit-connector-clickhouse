@@ -1,0 +1,161 @@
+// Copyright © 2026 Meroxa, Inc. & Yalantis
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package iterator
+
+// This file is NOT compiled in this tree. test/upgrade/run.sh copies it into a
+// checkout of the v0.1.0 tag (the last release whose source opens: v0.1.1
+// fails at Open with a LIMIT ? syntax error) as
+// source/iterator/upgrade_phase1_test.go and runs it there. It reads two
+// tables with the v0.1.0 source, stops each one after a record the way a
+// pipeline stops after its last acknowledged record, writes rows after the
+// stop, and records the version 1 position and the rows delivered so far in
+// $CLICKHOUSE_UPGRADE_FIXTURE. Phase 2
+// (source/iterator/upgrade_integration_test.go, in this tree) resumes from
+// those positions with the current source.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/conduitio-labs/conduit-connector-clickhouse/config"
+	"github.com/jmoiron/sqlx"
+)
+
+type upgradeRow struct {
+	ID int    `json:"id"`
+	TS uint64 `json:"ts"`
+}
+
+type upgradeCase struct {
+	Name      string       `json:"name"`
+	Table     string       `json:"table"`
+	Position  string       `json:"position"`
+	Delivered []int        `json:"delivered"`
+	Rows      []upgradeRow `json:"rows"`
+}
+
+func TestUpgradePhase1_V010(t *testing.T) {
+	url, out := os.Getenv("CLICKHOUSE_URL"), os.Getenv("CLICKHOUSE_UPGRADE_FIXTURE")
+	if url == "" || out == "" {
+		t.Fatal("CLICKHOUSE_URL and CLICKHOUSE_UPGRADE_FIXTURE must be set (run test/upgrade/run.sh)")
+	}
+
+	db, err := sqlx.Open("clickhouse", url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	suffix := fmt.Sprint(time.Now().UnixNano())
+
+	insert := func(table string, rows ...upgradeRow) {
+		for _, r := range rows {
+			if _, err := db.Exec(fmt.Sprintf("INSERT INTO %s VALUES (%d, %d, 'x')", table, r.TS, r.ID)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	read := func(table string, n int, between func()) ([]int, string) {
+		it, err := New(context.Background(), "clickhouse", &Position{}, config.SourceConfig{
+			Config:         config.Config{URL: url, Table: table, KeyColumns: []string{"id"}},
+			OrderingColumn: "ts", Snapshot: true, BatchSize: 3,
+		})
+		if err != nil {
+			t.Fatalf("v0.1.0 New: %v", err)
+		}
+		defer it.Stop() //nolint:errcheck // test
+
+		var got []int
+		var pos string
+
+		for len(got) < n {
+			if len(got) == 5 && between != nil {
+				between()
+			}
+
+			ok, err := it.HasNext(context.Background())
+			if err != nil || !ok {
+				t.Fatalf("v0.1.0 HasNext after %d records: %v, %v", len(got), ok, err)
+			}
+
+			rec, err := it.Next(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var row upgradeRow
+			if err := json.Unmarshal(rec.Payload.After.Bytes(), &row); err != nil {
+				t.Fatal(err)
+			}
+
+			got, pos = append(got, row.ID), string(rec.Position)
+		}
+
+		return got, pos
+	}
+
+	var cases []upgradeCase
+
+	// Stopped in the middle of the snapshot, right after the first of two rows
+	// that share ts=4. v0.1.0 resumed strictly after ts=4 and would skip id 5.
+	{
+		table := "CONDUIT_UPGRADE_SNAP_" + suffix
+		db.MustExec(fmt.Sprintf("CREATE TABLE %s (ts UInt64, id Int32, v String) ENGINE = MergeTree ORDER BY (ts, id)", table))
+		rows := []upgradeRow{{1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 4}, {6, 5}, {7, 6}, {8, 7}, {9, 8}, {10, 9}, {11, 10}}
+		insert(table, rows...)
+
+		delivered, pos := read(table, 4, nil)
+
+		after := []upgradeRow{{12, 11}, {13, 12}} // written while the pipeline is stopped
+		insert(table, after...)
+
+		cases = append(cases, upgradeCase{"mid-snapshot", table, pos, delivered, append(rows, after...)})
+	}
+
+	// Stopped during change capture, after the snapshot finished.
+	{
+		table := "CONDUIT_UPGRADE_CDC_" + suffix
+		db.MustExec(fmt.Sprintf("CREATE TABLE %s (ts UInt64, id Int32, v String) ENGINE = MergeTree ORDER BY (ts, id)", table))
+		rows := []upgradeRow{{1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}}
+		insert(table, rows...)
+
+		cdc := []upgradeRow{{6, 6}, {7, 7}, {8, 8}} // written after the snapshot ended
+		delivered, pos := read(table, 7, func() { insert(table, cdc...) })
+
+		after := []upgradeRow{{9, 9}, {10, 10}}
+		insert(table, after...)
+
+		all := append(append(rows, cdc...), after...)
+		cases = append(cases, upgradeCase{"cdc", table, pos, delivered, all})
+	}
+
+	b, err := json.MarshalIndent(cases, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(out, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, c := range cases {
+		t.Logf("%s: delivered %v, position %s", c.Name, c.Delivered, c.Position)
+	}
+}
