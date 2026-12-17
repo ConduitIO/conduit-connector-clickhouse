@@ -1,16 +1,16 @@
 # Publish workflow for conduit-connector-clickhouse.
 #
 # Adapted from ConduitIO/connector-publish-action's reference-publish-workflow.yml,
-# same file as ConduitIO/conduit-connector-s3 with the register job in dry-run mode.
+# same file as ConduitIO/conduit-connector-s3.
 # Triggered by a version tag push: this workflow's OWN identity
-# (conduitio-labs/conduit-connector-clickhouse/.github/workflows/publish.yml@<tag>) is what
+# (ConduitIO/conduit-connector-clickhouse/.github/workflows/publish.yml@<tag>) is what
 # becomes the pinned publisher.expectedIdentityPattern on first registration in
 # the connector registry. See the action's README ("Why composite, not
 # reusable").
 #
 # Three jobs: build (cosign-keyless sign, this repo's identity) -> provenance
 # (SLSA L3 via the slsa-github-generator reusable workflow, isolated) -> register
-# (assemble the index entry; dry run, see the register job).
+# (assemble the index entry and open the index-repo PR).
 
 name: publish
 
@@ -50,7 +50,7 @@ jobs:
 
       - name: Build + cosign-sign the artifact matrix
         id: publish
-        uses: ConduitIO/connector-publish-action@v1
+        uses: ConduitIO/connector-publish-action@19f3f9e2e6bcd04c6054ccf11e93d144b07a0417 # v1.0.8
         with:
           mode: build
           connector-name: clickhouse
@@ -91,26 +91,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # dry-run: assemble and check the index entry (identity resolution,
-      # routing) without opening a PR on the registry. Community-tier entries
-      # need the registry schema to carry license/tier first
-      # (ConduitIO/conduit#2963); the entry is added by hand until then.
-      # Remove dry-run and add index-repo-token to switch to automatic PRs.
-      - name: Assemble the index entry (dry run, no registry PR)
-        uses: ConduitIO/connector-publish-action@v1
+      - name: Open/update the index-repo PR
+        uses: ConduitIO/connector-publish-action@19f3f9e2e6bcd04c6054ccf11e93d144b07a0417 # v1.0.8
         with:
           mode: publish
-          dry-run: 'true'
           connector-name: clickhouse
           version: ${{ github.ref_name }}
           # build artifacts from job 1 — required because build and publish are
           # separate jobs (a step output can't cross a job boundary).
           artifacts-json: ${{ needs.build.outputs.artifacts }}
+          # min-protocol-version is compared with the conduit-connector-protocol
+          # version of the running Conduit. The plugin is built with SDK v0.18.1 on
+          # conduit-connector-protocol v0.12.0, whose server offers protocol
+          # versions 1, 2 and 3 (pconnector/server/serve.go, versionedPlugins), so
+          # it does not need a newer Conduit than 0.9.0 describes. Same value as
+          # conduit-connector-s3, which ships SDK v0.18.2. min-conduit-version
+          # stays at 0.15.0, the value the other ConduitIO connectors declare.
           min-conduit-version: '0.15.0'
           min-protocol-version: '0.9.0'
-          repository: https://github.com/conduitio-labs/conduit-connector-clickhouse
+          repository: https://github.com/ConduitIO/conduit-connector-clickhouse
           # First-registration only — a human-authored, tag-scoped identity
           # fragment. Omit on subsequent version bumps (routing.Decide ignores
           # it once the name exists).
           first-registration-identity-ref-pattern: 'refs/tags/v[0-9]+\.[0-9]+\.[0-9]+'
           provenance-bundle-url: https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/${{ needs.provenance.outputs.provenance-name }}
+          index-repo-token: ${{ secrets.REGISTRY_INDEX_PR_TOKEN }}

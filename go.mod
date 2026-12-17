@@ -1,6 +1,6 @@
 module github.com/conduitio-labs/conduit-connector-clickhouse
 
-go 1.26.9
+go 1.26.11
 
 require (
 	github.com/ClickHouse/clickhouse-go/v2 v2.52.0

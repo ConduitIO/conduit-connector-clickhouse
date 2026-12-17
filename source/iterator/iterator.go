@@ -391,6 +391,7 @@ func (iter *Iterator) fromLegacy() error {
 			return err
 		}
 
+		// guard: legacy-inclusive tests=TestSourceResume_LegacyPosition|TestUpgrade_FromV010
 		pos.Cursor = &Cursor{Ordering: Typed{Type: iter.orderingType, Value: text}, inclusive: true}
 	}
 
