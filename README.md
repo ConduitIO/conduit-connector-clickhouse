@@ -81,7 +81,7 @@ looks like another one.
 ### Position
 
 The position holds the cursor: the ordering value and the key values of the last row, each with its ClickHouse type and
-its text as `toString` prints it, the hash of that row and how many identical rows were handed out, and the end of the
+its text as `toString` prints it (for a `DateTime` or `DateTime64` column, in UTC: local wall-clock text is ambiguous in the hour clocks go back), the hash of that row and how many identical rows were handed out, and the end of the
 snapshot while it runs. It also records **which columns the row hash covers** (name and type), and the `orderingColumn`
 and key columns it was written for. A column added to the table later is not part of the hash, so adding a column
 between a stop and a restart changes nothing. A hashed column that was dropped or changed type, or a changed

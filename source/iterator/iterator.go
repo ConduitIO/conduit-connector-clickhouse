@@ -87,6 +87,10 @@ type Iterator struct {
 	// columns, as system.columns prints them.
 	orderingType string
 	keyTypes     []string
+	// orderingUTC and keyUTC mark time-typed cursor columns, whose text is
+	// rendered in UTC (see cursorType).
+	orderingUTC bool
+	keyUTC      []bool
 
 	// rowHash is the SQL expression that hashes a row over hashSpec.
 	rowHash  string
@@ -177,16 +181,23 @@ func (iter *Iterator) init(ctx context.Context, p Params) error {
 		return fmt.Errorf("populate key columns: %w", err)
 	}
 
-	if iter.orderingType, err = sortableType(types, iter.orderingColumn, "orderingColumn"); err != nil {
+	ordering, err := sortableType(types, iter.orderingColumn, "orderingColumn")
+	if err != nil {
 		return err
 	}
 
+	iter.orderingType, iter.orderingUTC = cursorType(ordering)
+
 	iter.keyTypes = make([]string, len(iter.keyColumns))
+	iter.keyUTC = make([]bool, len(iter.keyColumns))
 
 	for i, k := range iter.keyColumns {
-		if iter.keyTypes[i], err = sortableType(types, k, "keyColumns"); err != nil {
+		t, err := sortableType(types, k, "keyColumns")
+		if err != nil {
 			return err
 		}
+
+		iter.keyTypes[i], iter.keyUTC[i] = cursorType(t)
 	}
 
 	if lead := strings.TrimSpace(strings.SplitN(info.SortingKey, ",", 2)[0]); lead != iter.orderingColumn {
@@ -283,6 +294,43 @@ func sortableType(types map[string]string, column, param string) (string, error)
 	}
 
 	return t, nil
+}
+
+// cursorType is the type the cursor stores a column's text as, and CASTs it
+// back to. A DateTime or DateTime64 column's text is the UTC wall clock, so
+// the type is the same type in UTC.
+//
+// Invariant 2: local wall-clock text is ambiguous in the hour clocks go back
+// (02:30 in Europe/Berlin on the last Sunday of October is two instants), and
+// CAST picks the earlier one, so a cursor in the second such hour went back
+// an hour on every poll and the source re-read that hour forever. UTC text
+// names one instant. Comparing a column in its own zone with a UTC value
+// compares instants.
+func cursorType(t string) (string, bool) {
+	switch {
+	case t == "DateTime" || strings.HasPrefix(t, "DateTime("):
+		return "DateTime('UTC')", true
+	case strings.HasPrefix(t, "DateTime64("):
+		p := strings.TrimSuffix(strings.TrimPrefix(t, "DateTime64("), ")")
+		if i := strings.IndexByte(p, ','); i >= 0 {
+			p = p[:i]
+		}
+
+		return fmt.Sprintf("DateTime64(%s, 'UTC')", strings.TrimSpace(p)), true
+	}
+
+	return t, false
+}
+
+// cursorText is the select expression for a cursor column's text: toString,
+// in UTC for a time-typed column (see cursorType).
+func cursorText(column string, utc bool) string {
+	// guard: cursor-utc tests=TestSourceResume_DSTFallBackHour
+	if utc {
+		return fmt.Sprintf("toString(toTimeZone(%s, 'UTC'))", ident(column))
+	}
+
+	return fmt.Sprintf("toString(%s)", ident(column))
 }
 
 // initialPosition fills in the position of a source that has none, or
@@ -605,10 +653,11 @@ func (iter *Iterator) orderBy(desc bool) string {
 // position is built from what ClickHouse prints, not from the Go values the
 // driver decoded.
 func (iter *Iterator) helperSelect() string {
-	parts := []string{fmt.Sprintf("toString(%s) AS %s", ident(iter.orderingColumn), ident(helperOrdering))}
+	parts := []string{fmt.Sprintf("%s AS %s", cursorText(iter.orderingColumn, iter.orderingUTC), ident(helperOrdering))}
 
 	for i, k := range iter.keyColumns {
-		parts = append(parts, fmt.Sprintf("toString(%s) AS %s", ident(k), ident(fmt.Sprintf("%s%d", helperKey, i))))
+		alias := ident(fmt.Sprintf("%s%d", helperKey, i))
+		parts = append(parts, fmt.Sprintf("%s AS %s", cursorText(k, iter.keyUTC[i]), alias))
 	}
 
 	parts = append(parts, fmt.Sprintf("%s AS %s", iter.rowHash, ident(helperHash)))
