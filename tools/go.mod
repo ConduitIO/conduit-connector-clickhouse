@@ -1,6 +1,6 @@
 module github.com/conduitio-labs/conduit-connector-clickhouse/tools
 
-go 1.26.9
+go 1.26.12
 
 tool (
 	github.com/conduitio/conduit-connector-sdk/conn-sdk-cli

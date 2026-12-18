@@ -1,0 +1,221 @@
+// Copyright © 2026 Meroxa, Inc. & Yalantis
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package iterator
+
+// This file is NOT compiled in this tree. test/upgrade/run.sh copies it into a
+// checkout of the v0.1.0 tag (the last release whose source opens: v0.1.1
+// fails at Open with a LIMIT ? syntax error) as
+// source/iterator/upgrade_phase1_test.go and runs it there. It reads two
+// tables with the v0.1.0 source, stops each one after a record the way a
+// pipeline stops after its last acknowledged record, writes rows after the
+// stop, and records the version 1 position and the rows delivered so far in
+// $CLICKHOUSE_UPGRADE_FIXTURE. Phase 2
+// (source/iterator/upgrade_integration_test.go, in this tree) resumes from
+// those positions with the current source.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/conduitio-labs/conduit-connector-clickhouse/config"
+	"github.com/jmoiron/sqlx"
+)
+
+type upgradeRow struct {
+	ID int    `json:"id"`
+	TS uint64 `json:"ts"`
+}
+
+type upgradeCase struct {
+	Name      string       `json:"name"`
+	Table     string       `json:"table"`
+	Position  string       `json:"position"`
+	Delivered []int        `json:"delivered"`
+	Rows      []upgradeRow `json:"rows"`
+}
+
+func TestUpgradePhase1_V010(t *testing.T) {
+	url, out := os.Getenv("CLICKHOUSE_URL"), os.Getenv("CLICKHOUSE_UPGRADE_FIXTURE")
+	if url == "" || out == "" {
+		t.Fatal("CLICKHOUSE_URL and CLICKHOUSE_UPGRADE_FIXTURE must be set (run test/upgrade/run.sh)")
+	}
+
+	db, err := sqlx.Open("clickhouse", url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	suffix := fmt.Sprint(time.Now().UnixNano())
+
+	// read reads with the v0.1.0 source until done reports true, calling
+	// between once before the first read after every id in betweenAfter has
+	// been delivered. It fails after 60 records: v0.1.0 re-delivers some
+	// DateTime64 rows, and a case must still reach the state it names.
+	read := func(table string, done func(got []int, pos string) bool, betweenAfter []int, between func()) ([]int, string) {
+		it, err := New(context.Background(), "clickhouse", &Position{}, config.SourceConfig{
+			Config:         config.Config{URL: url, Table: table, KeyColumns: []string{"id"}},
+			OrderingColumn: "ts", Snapshot: true, BatchSize: 3,
+		})
+		if err != nil {
+			t.Fatalf("v0.1.0 New: %v", err)
+		}
+		defer it.Stop() //nolint:errcheck // test
+
+		var got []int
+		var pos string
+
+		seen := map[int]bool{}
+		called := between == nil
+
+		for !done(got, pos) {
+			if len(got) >= 60 {
+				t.Fatalf("v0.1.0 read %v from %s and did not reach the case's state (last position %s)", got, table, pos)
+			}
+
+			if !called {
+				all := true
+				for _, id := range betweenAfter {
+					all = all && seen[id]
+				}
+
+				if all {
+					between()
+					called = true
+				}
+			}
+
+			ok, err := it.HasNext(context.Background())
+			if err != nil || !ok {
+				t.Fatalf("v0.1.0 HasNext after %v: %v, %v", got, ok, err)
+			}
+
+			rec, err := it.Next(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var row struct {
+				ID int `json:"id"`
+			}
+			if err := json.Unmarshal(rec.Payload.After.Bytes(), &row); err != nil {
+				t.Fatal(err)
+			}
+
+			got, pos = append(got, row.ID), string(rec.Position)
+			seen[row.ID] = true
+		}
+
+		return got, pos
+	}
+
+	lastIs := func(id int) func([]int, string) bool {
+		return func(got []int, _ string) bool { return len(got) > 0 && got[len(got)-1] == id }
+	}
+
+	var cases []upgradeCase
+
+	// Each ordering type v0.1.0 users ran with: an integer, and the time
+	// types whose v0.1.0 positions hold a JSON-encoded Go time. ts is the
+	// logical value n; value renders it in the column's type.
+	// cdc: whether v0.1.0 can reach change capture on the type. It cannot on
+	// DateTime64 with sub-second values: it compares with the fraction cut
+	// off and re-reads the same row forever (it read 1 2 3 3 4 4 4 ... in
+	// phase 1), so only mid-snapshot DateTime64 positions exist.
+	types := []struct {
+		tag, typ string
+		value    func(n uint64) string
+		cdc      bool
+	}{
+		{"u64", "UInt64", func(n uint64) string { return fmt.Sprint(n) }, true},
+		{"dt", "DateTime('UTC')", func(n uint64) string { return fmt.Sprintf("toDateTime(%d, 'UTC')", 1796083200+n) }, true},
+		{"dtberlin", "DateTime('Europe/Berlin')", func(n uint64) string { return fmt.Sprintf("toDateTime(%d, 'Europe/Berlin')", 1796083200+n) }, true},
+		{"dt64", "DateTime64(3, 'UTC')", func(n uint64) string { return fmt.Sprintf("toDateTime64(%d.125, 3, 'UTC')", 1796083200+n) }, false},
+		{"date", "Date", func(n uint64) string { return fmt.Sprintf("toDate(%d)", 20000+n) }, true},
+	}
+
+	for _, ty := range types {
+		insert := func(table string, rows ...upgradeRow) {
+			for _, r := range rows {
+				if _, err := db.Exec(fmt.Sprintf("INSERT INTO %s VALUES (%s, %d, 'x')", table, ty.value(r.TS), r.ID)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		create := func(kind string) string {
+			table := fmt.Sprintf("CONDUIT_UPGRADE_%s_%s_%s", kind, ty.tag, suffix)
+			db.MustExec(fmt.Sprintf("CREATE TABLE %s (ts %s, id Int32, v String) ENGINE = MergeTree ORDER BY (ts, id)", table, ty.typ))
+			return table
+		}
+
+		// Stopped in the middle of the snapshot, right after the first of two
+		// rows that share ts=4. v0.1.0 resumed strictly after ts=4 and would
+		// skip id 5.
+		{
+			table := create("SNAP")
+			rows := []upgradeRow{{1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 4}, {6, 5}, {7, 6}, {8, 7}, {9, 8}, {10, 9}, {11, 10}}
+			insert(table, rows...)
+
+			// Stop right after id 4, the first of the two rows at ts=4.
+			delivered, pos := read(table, lastIs(4), nil, nil)
+
+			after := []upgradeRow{{12, 11}, {13, 12}} // written while the pipeline is stopped
+			insert(table, after...)
+
+			cases = append(cases, upgradeCase{ty.tag + "/mid-snapshot", table, pos, delivered, append(rows, after...)})
+		}
+
+		// Stopped during change capture, after the snapshot finished.
+		if ty.cdc {
+			table := create("CDC")
+			rows := []upgradeRow{{1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}}
+			insert(table, rows...)
+
+			cdc := []upgradeRow{{6, 6}, {7, 7}, {8, 8}} // written after the snapshot ended
+			// Insert the CDC rows once the snapshot rows are delivered, and stop
+			// at id 7 in change capture: the position must have no snapshot end.
+			delivered, pos := read(table, func(got []int, pos string) bool {
+				return lastIs(7)(got, pos) && strings.Contains(pos, `"latestSnapshotValue":null`)
+			}, []int{1, 2, 3, 4, 5}, func() { insert(table, cdc...) })
+			if !strings.Contains(pos, `"latestSnapshotValue":null`) {
+				t.Fatalf("%s/cdc: the position %s is not in change capture", ty.tag, pos)
+			}
+
+			after := []upgradeRow{{9, 9}, {10, 10}}
+			insert(table, after...)
+
+			all := append(append(rows, cdc...), after...)
+			cases = append(cases, upgradeCase{ty.tag + "/cdc", table, pos, delivered, all})
+		}
+	}
+
+	b, err := json.MarshalIndent(cases, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(out, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, c := range cases {
+		t.Logf("%s: delivered %v, position %s", c.Name, c.Delivered, c.Position)
+	}
+}

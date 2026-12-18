@@ -576,3 +576,128 @@ func TestSourceExternalState_HashSpecMismatch(t *testing.T) {
 		}
 	})
 }
+
+// The hour clocks go back in Europe/Berlin (2026-10-25, 01:00 to 02:00 UTC)
+// shows 02:00 to 02:59 twice. A cursor stored as local wall-clock text named
+// the earlier instant, so the source went back an hour on every poll and
+// re-read that hour forever once it held more rows than one batch. Rows every
+// 5 minutes from 00:00 UTC put 12 rows in the repeated hour; the batch is 2.
+func TestSourceResume_DSTFallBackHour(t *testing.T) {
+	const rows = 36
+
+	for _, tc := range []struct {
+		name, ddl string
+		params    func(e *env, table string) Params
+	}{
+		{"ordering column",
+			"CREATE TABLE %s (ts DateTime('Europe/Berlin'), id Int32, v String) ENGINE = MergeTree ORDER BY (ts, id)",
+			func(e *env, table string) Params { return e.params(table) }},
+		{"key column",
+			"CREATE TABLE %s (g UInt8, ts DateTime64(3, 'Europe/Berlin'), id Int32, v String) " +
+				"ENGINE = MergeTree ORDER BY (g, ts)",
+			func(e *env, table string) Params {
+				p := e.params(table)
+				p.OrderingColumn, p.KeyColumns = "g", []string{"ts"}
+
+				return p
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			table := e.table(tc.ddl)
+
+			for i := 0; i < rows; i++ {
+				ts := 1792886400 + 300*i // 2026-10-25T00:00:00Z + 5 minutes each
+				if tc.name == "ordering column" {
+					e.exec(fmt.Sprintf("INSERT INTO %s VALUES (toDateTime(%d, 'UTC'), %d, 'x')", table, ts, i))
+				} else {
+					e.exec(fmt.Sprintf("INSERT INTO %s VALUES (1, toDateTime64(%d, 3, 'UTC'), %d, 'x')", table, ts, i))
+				}
+			}
+
+			it, err := e.open(tc.params(e, table), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			recs := readN(t, it, 3*rows) // a looping cursor reads past rows
+			got := ids(t, recs)
+
+			for i, id := range got {
+				if i >= rows || id != i {
+					t.Fatalf("read %v: want 0..%d once, in order (the cursor went back in the repeated hour)", got, rows-1)
+				}
+			}
+
+			if len(got) != rows {
+				t.Fatalf("read %d rows, want %d", len(got), rows)
+			}
+
+			// Resume from a row in the second 02:xx hour (row 15 is 01:15 UTC).
+			it2, err := e.open(tc.params(e, table), recs[15].Position)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			after := ids(t, readN(t, it2, 3*rows))
+			if len(after) != rows-16 || after[0] != 16 || after[len(after)-1] != rows-1 {
+				t.Fatalf("resumed after row 15 and read %v, want 16..%d", after, rows-1)
+			}
+		})
+	}
+}
+
+// A version 1 position on a time-typed ordering column holds a JSON-encoded Go
+// time. It resumes from that instant, in the column's timezone; a string that
+// is not such a time is refused with a code instead of guessed at.
+func TestFromLegacy_TimeOrdering(t *testing.T) {
+	e := newEnv(t)
+	table := e.table("CREATE TABLE %s (ts DateTime('Europe/Berlin'), id Int32, v String) " +
+		"ENGINE = MergeTree ORDER BY (ts, id)")
+
+	for id := 1; id <= 3; id++ {
+		e.exec(fmt.Sprintf("INSERT INTO %s VALUES (toDateTime(%d, 'UTC'), %d, 'x')", table, 1796083200+id, id))
+	}
+
+	// id 2's instant, written by v0.1.0 in the column's offset.
+	pos := opencdc.Position(`{"lastProcessedValue":"2026-12-01T01:00:02+01:00","latestSnapshotValue":null}`)
+
+	it, err := e.open(e.params(table), pos)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := fmt.Sprint(ids(t, readN(t, it, 10))); got != "[2 3]" {
+		t.Fatalf("read %s from a version 1 position at id 2's instant, want [2 3]", got)
+	}
+
+	_, err = e.open(e.params(table), opencdc.Position(`{"lastProcessedValue":"yesterday"}`))
+	if codes.Of(err) != codes.PositionUnsupported {
+		t.Fatalf("version 1 time that is not RFC 3339: %v, want %s", err, codes.PositionUnsupported)
+	}
+}
+
+// A v0.1.0 position in the second hour of the DST fall-back (02:15 CET,
+// 01:15 UTC) resumes at that instant, not an hour earlier: the legacy value is
+// converted to the cursor's UTC text.
+func TestFromLegacy_DSTFallBackHour(t *testing.T) {
+	e := newEnv(t)
+	table := e.table("CREATE TABLE %s (ts DateTime('Europe/Berlin'), id Int32, v String) " +
+		"ENGINE = MergeTree ORDER BY (ts, id)")
+
+	for i := 0; i < 36; i++ {
+		e.exec(fmt.Sprintf("INSERT INTO %s VALUES (toDateTime(%d, 'UTC'), %d, 'x')", table, 1792886400+300*i, i))
+	}
+
+	pos := opencdc.Position(`{"lastProcessedValue":"2026-10-25T02:15:00+01:00","latestSnapshotValue":null}`)
+
+	it, err := e.open(e.params(table), pos)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := ids(t, readN(t, it, 100))
+	if len(got) != 21 || got[0] != 15 || got[len(got)-1] != 35 {
+		t.Fatalf("read %v from a v0.1.0 position at row 15's instant, want 15..35 (inclusive resume)", got)
+	}
+}

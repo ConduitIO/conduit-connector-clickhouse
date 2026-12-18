@@ -81,7 +81,7 @@ looks like another one.
 ### Position
 
 The position holds the cursor: the ordering value and the key values of the last row, each with its ClickHouse type and
-its text as `toString` prints it, the hash of that row and how many identical rows were handed out, and the end of the
+its text as `toString` prints it (for a `DateTime` or `DateTime64` column, in UTC: local wall-clock text is ambiguous in the hour clocks go back), the hash of that row and how many identical rows were handed out, and the end of the
 snapshot while it runs. It also records **which columns the row hash covers** (name and type), and the `orderingColumn`
 and key columns it was written for. A column added to the table later is not part of the hash, so adding a column
 between a stop and a restart changes nothing. A hashed column that was dropped or changed type, or a changed
@@ -90,9 +90,20 @@ and the position must be reset. Nothing is a JSON number, so `UInt64` and
 `Int64` above 2^53 and `DateTime64` keep every digit. It has a version field.
 
 Positions written by earlier versions (`{"lastProcessedValue": ...}`) are read and resumed with the ordering value
-**inclusive**: rows that tie with the last value are read again (at-least-once) instead of skipped. A version 1 number
-above 2^53 had been through a float64 and is refused with `CLICKHOUSE_POSITION_UNSUPPORTED`; reset the position to read the
-table again. Downgrading to a connector that does not know the new position is not supported.
+**inclusive**: rows that tie with the last value are read again (at-least-once) instead of skipped. On a `Date`,
+`DateTime` or `DateTime64` ordering column, v0.1.0 stored the value as an RFC 3339 time with the offset it was read
+in; it is converted to the column's own type, timezone and precision, so the resume starts at the same instant. A
+version 1 number above 2^53 had been through a float64, and a version 1 time that is not RFC 3339 was not written by
+v0.1.0: both are refused with `CLICKHOUSE_POSITION_UNSUPPORTED`; reset the position to read the table again.
+`make test-upgrade` checks the upgrade from v0.1.0 with positions v0.1.0 itself wrote: for `UInt64`, `DateTime`
+(UTC and Europe/Berlin) and `Date` ordering columns mid-snapshot and during change capture, and for `DateTime64(3)`
+mid-snapshot only. v0.1.0 never reaches change capture on a `DateTime64` column with sub-second values: it compares
+without the fraction and re-reads the same row forever.
+
+Downgrading is not supported. v0.1.1's source cannot open on any server. v0.1.0 reads a version 2 position as an empty one and
+starts over: with `snapshot: true` it reads the whole table again (duplicates), with `snapshot: false` it starts at the
+newest row and skips everything in between. To go back to v0.1.0, stop the pipeline and reset its position, and choose
+`snapshot: true`.
 
 ### Table Name
 
@@ -209,7 +220,7 @@ list of keys (for update operations only). A null key value is refused: a mutati
 
 `CLICKHOUSE_TABLE_NOT_FOUND`, `CLICKHOUSE_ENGINE_UNSUPPORTED_OP`, `CLICKHOUSE_VERSION_UNDEFINED`,
 `CLICKHOUSE_VALUE_UNSUPPORTED`, `CLICKHOUSE_NULL_VIOLATION`, `CLICKHOUSE_SCHEMA_DRIFT`, `CLICKHOUSE_TABLE_NOT_ALLOWED`,
-`CLICKHOUSE_MUTATION_NOT_APPLIED`, `CLICKHOUSE_CONFIG_INVALID`, `CLICKHOUSE_COLUMN_MISSING`, `CLICKHOUSE_ROW_NOT_FOUND`. Each error names the parameter it concerns and a fix.
+`CLICKHOUSE_MUTATION_NOT_APPLIED`, `CLICKHOUSE_CONFIG_INVALID`, `CLICKHOUSE_COLUMN_MISSING`, `CLICKHOUSE_ROW_NOT_FOUND`. Each coded error names the parameter it concerns and a fix. Errors from the ClickHouse driver or server are passed through and carry no code.
 
 ### Upgrading from earlier versions
 

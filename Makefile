@@ -12,6 +12,10 @@ CLICKHOUSE_URL ?= clickhouse://default:password@localhost:9000/default
 test:
 	CLICKHOUSE_URL=$(CLICKHOUSE_URL) go test $(GOTEST_FLAGS) -count=1 -race ./...
 
+.PHONY: test-upgrade
+test-upgrade:
+	CLICKHOUSE_URL=$(CLICKHOUSE_URL) test/upgrade/run.sh
+
 .PHONY: up
 up:
 	docker compose -f test/docker-compose.yml up --quiet-pull -d --wait
