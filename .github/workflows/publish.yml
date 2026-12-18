@@ -37,16 +37,27 @@ jobs:
       # so the release must exist first. release.yml (GoReleaser) also creates
       # it on this same tag — both fire in parallel with no ordering. Create it
       # here if absent (idempotent: `|| true` on the already-exists race);
-      # GoReleaser's `release.mode: keep-existing` then tolerates it. --generate-notes
-      # gives reasonable notes even when this step wins the race.
-      - name: Ensure the release exists
+      # GoReleaser's `release.mode: keep-existing` (set in .goreleaser.yml) then
+      # tolerates it and keeps whatever notes the release has.
+      #
+      # Notes: docs/releases/<tag>.md at the tag is the release body. It is set
+      # whichever job created the release, so a GoReleaser changelog that won the
+      # race is replaced. A tag without a notes file gets --generate-notes.
+      - name: Ensure the release exists, with its notes
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$TAG" --generate-notes \
-            || echo "release $TAG already exists — nothing to create"
+          notes="docs/releases/${TAG}.md"
+          if [ -f "$notes" ]; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "$TAG" --notes-file "$notes" \
+              || gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$notes"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "$TAG" --generate-notes \
+              || echo "release $TAG already exists and has no notes file; keeping its notes"
+          fi
 
       - name: Build + cosign-sign the artifact matrix
         id: publish

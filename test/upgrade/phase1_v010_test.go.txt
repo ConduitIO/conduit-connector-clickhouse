@@ -64,14 +64,6 @@ func TestUpgradePhase1_V010(t *testing.T) {
 
 	suffix := fmt.Sprint(time.Now().UnixNano())
 
-	insert := func(table string, rows ...upgradeRow) {
-		for _, r := range rows {
-			if _, err := db.Exec(fmt.Sprintf("INSERT INTO %s VALUES (%d, %d, 'x')", table, r.TS, r.ID)); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-
 	read := func(table string, n int, between func()) ([]int, string) {
 		it, err := New(context.Background(), "clickhouse", &Position{}, config.SourceConfig{
 			Config:         config.Config{URL: url, Table: table, KeyColumns: []string{"id"}},
@@ -100,7 +92,9 @@ func TestUpgradePhase1_V010(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			var row upgradeRow
+			var row struct {
+				ID int `json:"id"`
+			}
 			if err := json.Unmarshal(rec.Payload.After.Bytes(), &row); err != nil {
 				t.Fatal(err)
 			}
@@ -113,37 +107,65 @@ func TestUpgradePhase1_V010(t *testing.T) {
 
 	var cases []upgradeCase
 
-	// Stopped in the middle of the snapshot, right after the first of two rows
-	// that share ts=4. v0.1.0 resumed strictly after ts=4 and would skip id 5.
-	{
-		table := "CONDUIT_UPGRADE_SNAP_" + suffix
-		db.MustExec(fmt.Sprintf("CREATE TABLE %s (ts UInt64, id Int32, v String) ENGINE = MergeTree ORDER BY (ts, id)", table))
-		rows := []upgradeRow{{1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 4}, {6, 5}, {7, 6}, {8, 7}, {9, 8}, {10, 9}, {11, 10}}
-		insert(table, rows...)
-
-		delivered, pos := read(table, 4, nil)
-
-		after := []upgradeRow{{12, 11}, {13, 12}} // written while the pipeline is stopped
-		insert(table, after...)
-
-		cases = append(cases, upgradeCase{"mid-snapshot", table, pos, delivered, append(rows, after...)})
+	// Each ordering type v0.1.0 users ran with: an integer, and the time
+	// types whose v0.1.0 positions hold a JSON-encoded Go time. ts is the
+	// logical value n; value renders it in the column's type.
+	types := []struct {
+		tag, typ string
+		value    func(n uint64) string
+	}{
+		{"u64", "UInt64", func(n uint64) string { return fmt.Sprint(n) }},
+		{"dt", "DateTime('UTC')", func(n uint64) string { return fmt.Sprintf("toDateTime(%d, 'UTC')", 1796083200+n) }},
+		{"dtberlin", "DateTime('Europe/Berlin')", func(n uint64) string { return fmt.Sprintf("toDateTime(%d, 'Europe/Berlin')", 1796083200+n) }},
+		{"dt64", "DateTime64(3, 'UTC')", func(n uint64) string { return fmt.Sprintf("toDateTime64(%d.125, 3, 'UTC')", 1796083200+n) }},
+		{"date", "Date", func(n uint64) string { return fmt.Sprintf("toDate(%d)", 20000+n) }},
 	}
 
-	// Stopped during change capture, after the snapshot finished.
-	{
-		table := "CONDUIT_UPGRADE_CDC_" + suffix
-		db.MustExec(fmt.Sprintf("CREATE TABLE %s (ts UInt64, id Int32, v String) ENGINE = MergeTree ORDER BY (ts, id)", table))
-		rows := []upgradeRow{{1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}}
-		insert(table, rows...)
+	for _, ty := range types {
+		insert := func(table string, rows ...upgradeRow) {
+			for _, r := range rows {
+				if _, err := db.Exec(fmt.Sprintf("INSERT INTO %s VALUES (%s, %d, 'x')", table, ty.value(r.TS), r.ID)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		create := func(kind string) string {
+			table := fmt.Sprintf("CONDUIT_UPGRADE_%s_%s_%s", kind, ty.tag, suffix)
+			db.MustExec(fmt.Sprintf("CREATE TABLE %s (ts %s, id Int32, v String) ENGINE = MergeTree ORDER BY (ts, id)", table, ty.typ))
+			return table
+		}
 
-		cdc := []upgradeRow{{6, 6}, {7, 7}, {8, 8}} // written after the snapshot ended
-		delivered, pos := read(table, 7, func() { insert(table, cdc...) })
+		// Stopped in the middle of the snapshot, right after the first of two
+		// rows that share ts=4. v0.1.0 resumed strictly after ts=4 and would
+		// skip id 5.
+		{
+			table := create("SNAP")
+			rows := []upgradeRow{{1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 4}, {6, 5}, {7, 6}, {8, 7}, {9, 8}, {10, 9}, {11, 10}}
+			insert(table, rows...)
 
-		after := []upgradeRow{{9, 9}, {10, 10}}
-		insert(table, after...)
+			delivered, pos := read(table, 4, nil)
 
-		all := append(append(rows, cdc...), after...)
-		cases = append(cases, upgradeCase{"cdc", table, pos, delivered, all})
+			after := []upgradeRow{{12, 11}, {13, 12}} // written while the pipeline is stopped
+			insert(table, after...)
+
+			cases = append(cases, upgradeCase{ty.tag + "/mid-snapshot", table, pos, delivered, append(rows, after...)})
+		}
+
+		// Stopped during change capture, after the snapshot finished.
+		{
+			table := create("CDC")
+			rows := []upgradeRow{{1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}}
+			insert(table, rows...)
+
+			cdc := []upgradeRow{{6, 6}, {7, 7}, {8, 8}} // written after the snapshot ended
+			delivered, pos := read(table, 7, func() { insert(table, cdc...) })
+
+			after := []upgradeRow{{9, 9}, {10, 10}}
+			insert(table, after...)
+
+			all := append(append(rows, cdc...), after...)
+			cases = append(cases, upgradeCase{ty.tag + "/cdc", table, pos, delivered, all})
+		}
 	}
 
 	b, err := json.MarshalIndent(cases, "", "  ")

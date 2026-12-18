@@ -339,7 +339,7 @@ func (iter *Iterator) initialPosition(ctx context.Context, snapshot bool) error 
 	pos := iter.position
 
 	if pos.legacy() {
-		return iter.fromLegacy()
+		return iter.fromLegacy(ctx)
 	}
 
 	if pos.Cursor != nil || pos.SnapshotEnd != nil {
@@ -382,11 +382,11 @@ func (iter *Iterator) checkCursor(cs ...*Cursor) error {
 // ordering value only, and resumed strictly after it, so rows tying with it
 // were skipped. The converted cursor is read inclusively: rows tying with
 // the last value are read again (at-least-once), never skipped.
-func (iter *Iterator) fromLegacy() error {
+func (iter *Iterator) fromLegacy(ctx context.Context) error {
 	pos := iter.position
 
 	if pos.LastProcessedValue != nil {
-		text, err := legacyText(pos.LastProcessedValue)
+		text, err := iter.legacyOrdering(ctx, pos.LastProcessedValue)
 		if err != nil {
 			return err
 		}
@@ -396,7 +396,7 @@ func (iter *Iterator) fromLegacy() error {
 	}
 
 	if pos.LatestSnapshotValue != nil {
-		text, err := legacyText(pos.LatestSnapshotValue)
+		text, err := iter.legacyOrdering(ctx, pos.LatestSnapshotValue)
 		if err != nil {
 			return err
 		}
@@ -407,6 +407,78 @@ func (iter *Iterator) fromLegacy() error {
 	pos.LastProcessedValue, pos.LatestSnapshotValue = nil, nil
 
 	return nil
+}
+
+// legacyOrdering renders a version 1 ordering value as the text the cursor
+// CASTs back to the ordering column's type. v0.1.0 stored a Date, DateTime or
+// DateTime64 value as a JSON-encoded Go time (RFC 3339, with the offset it was
+// read in), which CAST does not parse under the default
+// date_time_input_format. Such a value is converted to the column's own
+// toString text: a Date takes the calendar date as written (v0.1.0 read it as
+// midnight in its own offset); a DateTime or DateTime64 is converted by the
+// server, so the instant is kept exactly and rendered in the column's
+// timezone and precision.
+func (iter *Iterator) legacyOrdering(ctx context.Context, v any) (string, error) {
+	text, err := legacyText(v)
+	if err != nil {
+		return "", err
+	}
+
+	s, isString := v.(string)
+	base := baseType(iter.orderingType)
+
+	if !isString || !isTimeType(base) {
+		return text, nil
+	}
+
+	t, perr := time.Parse(time.RFC3339Nano, s)
+	if perr != nil {
+		// Not a JSON-encoded Go time: v0.1.0 did not write it, so it is not
+		// guessed at.
+		// guard: legacy-time-unparsed tests=TestFromLegacy_TimeOrdering
+		return "", legacyTimeError(s, iter.orderingType, perr)
+	}
+
+	if base == "Date" || base == "Date32" {
+		return t.Format(time.DateOnly), nil
+	}
+
+	var out string
+
+	q := fmt.Sprintf("SELECT toString(CAST(parseDateTime64BestEffort(%s, 9, 'UTC') AS %s))",
+		quote(t.UTC().Format(time.RFC3339Nano)), iter.orderingType)
+	if err := iter.db.QueryRowxContext(ctx, q).Scan(&out); err != nil {
+		return "", legacyTimeError(s, iter.orderingType, err)
+	}
+
+	return out, nil
+}
+
+// baseType is the type name without its parameters: DateTime64(3, 'UTC') is
+// DateTime64.
+func baseType(t string) string {
+	if i := strings.IndexByte(t, '('); i >= 0 {
+		return t[:i]
+	}
+
+	return t
+}
+
+func isTimeType(base string) bool {
+	switch base {
+	case "Date", "Date32", "DateTime", "DateTime64":
+		return true
+	}
+
+	return false
+}
+
+func legacyTimeError(s, typ string, err error) error {
+	return &codes.Error{
+		Code: codes.PositionUnsupported, Param: paramPosition,
+		Msg: fmt.Sprintf("the version 1 position holds %q, which cannot be converted to the ordering column type %s: %v", s, typ, err), //nolint:lll // message text
+		Fix: "reset the pipeline's position (snapshot: true re-reads the table)",
+	}
 }
 
 // HasNext returns a bool indicating whether the iterator has the next record to return or not.

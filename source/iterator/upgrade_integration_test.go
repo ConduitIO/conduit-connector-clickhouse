@@ -24,7 +24,9 @@ import (
 )
 
 // TestUpgrade_FromV010 is phase 2 of test/upgrade/run.sh. Phase 1 ran the
-// v0.1.0 source against real tables and stopped it after a record, once in
+// v0.1.0 source against real tables, one per ordering type (an integer and
+// the Date, DateTime and DateTime64 types whose v0.1.0 positions hold a
+// JSON-encoded Go time) and stopped it after a record, once in
 // the middle of the snapshot and once during change capture, then wrote more
 // rows. This test resumes each table from the version 1 position v0.1.0
 // stored and checks the upgrade loses nothing:
@@ -61,8 +63,10 @@ func TestUpgrade_FromV010(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if len(cases) != 2 {
-		t.Fatalf("fixture has %d cases, want 2 (mid-snapshot, cdc)", len(cases))
+	// Five ordering types (UInt64, DateTime in UTC and in Europe/Berlin,
+	// DateTime64(3), Date), each stopped mid-snapshot and during change capture.
+	if len(cases) != 10 {
+		t.Fatalf("fixture has %d cases, want 10 (5 ordering types x mid-snapshot, cdc)", len(cases))
 	}
 
 	for _, c := range cases {
