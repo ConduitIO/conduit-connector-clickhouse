@@ -64,9 +64,11 @@ func TestUpgrade_FromV010(t *testing.T) {
 	}
 
 	// Five ordering types (UInt64, DateTime in UTC and in Europe/Berlin,
-	// DateTime64(3), Date), each stopped mid-snapshot and during change capture.
-	if len(cases) != 10 {
-		t.Fatalf("fixture has %d cases, want 10 (5 ordering types x mid-snapshot, cdc)", len(cases))
+	// DateTime64(3), Date), each stopped mid-snapshot, and all but DateTime64
+	// during change capture: v0.1.0 never reaches change capture on a
+	// DateTime64 column with sub-second values (see phase 1).
+	if len(cases) != 9 {
+		t.Fatalf("fixture has %d cases, want 9 (5 ordering types mid-snapshot, 4 in change capture)", len(cases))
 	}
 
 	for _, c := range cases {
