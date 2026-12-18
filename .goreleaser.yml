@@ -9,6 +9,10 @@ builds:
       - CGO_ENABLED=0
     ldflags:
       - "-s -w -X 'github.com/conduitio-labs/conduit-connector-clickhouse.version={{ .Tag }}'"
+release:
+  # publish.yml may create the release first and sets its notes from
+  # docs/releases/<tag>.md; keep them.
+  mode: keep-existing
 checksum:
   name_template: checksums.txt
 archives:

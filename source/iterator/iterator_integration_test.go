@@ -644,5 +644,32 @@ func TestSourceResume_DSTFallBackHour(t *testing.T) {
 				t.Fatalf("resumed after row 15 and read %v, want 16..%d", after, rows-1)
 			}
 		})
+// A version 1 position on a time-typed ordering column holds a JSON-encoded Go
+// time. It resumes from that instant, in the column's timezone; a string that
+// is not such a time is refused with a code instead of guessed at.
+func TestFromLegacy_TimeOrdering(t *testing.T) {
+	e := newEnv(t)
+	table := e.table("CREATE TABLE %s (ts DateTime('Europe/Berlin'), id Int32, v String) " +
+		"ENGINE = MergeTree ORDER BY (ts, id)")
+
+	for id := 1; id <= 3; id++ {
+		e.exec(fmt.Sprintf("INSERT INTO %s VALUES (toDateTime(%d, 'UTC'), %d, 'x')", table, 1796083200+id, id))
+	}
+
+	// id 2's instant, written by v0.1.0 in the column's offset.
+	pos := opencdc.Position(`{"lastProcessedValue":"2026-12-01T01:00:02+01:00","latestSnapshotValue":null}`)
+
+	it, err := e.open(e.params(table), pos)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := fmt.Sprint(ids(t, readN(t, it, 10))); got != "[2 3]" {
+		t.Fatalf("read %s from a version 1 position at id 2's instant, want [2 3]", got)
+	}
+
+	_, err = e.open(e.params(table), opencdc.Position(`{"lastProcessedValue":"yesterday"}`))
+	if codes.Of(err) != codes.PositionUnsupported {
+		t.Fatalf("version 1 time that is not RFC 3339: %v, want %s", err, codes.PositionUnsupported)
 	}
 }
