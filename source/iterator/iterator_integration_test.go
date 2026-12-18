@@ -644,6 +644,9 @@ func TestSourceResume_DSTFallBackHour(t *testing.T) {
 				t.Fatalf("resumed after row 15 and read %v, want 16..%d", after, rows-1)
 			}
 		})
+	}
+}
+
 // A version 1 position on a time-typed ordering column holds a JSON-encoded Go
 // time. It resumes from that instant, in the column's timezone; a string that
 // is not such a time is refused with a code instead of guessed at.
@@ -671,5 +674,30 @@ func TestFromLegacy_TimeOrdering(t *testing.T) {
 	_, err = e.open(e.params(table), opencdc.Position(`{"lastProcessedValue":"yesterday"}`))
 	if codes.Of(err) != codes.PositionUnsupported {
 		t.Fatalf("version 1 time that is not RFC 3339: %v, want %s", err, codes.PositionUnsupported)
+	}
+}
+
+// A v0.1.0 position in the second hour of the DST fall-back (02:15 CET,
+// 01:15 UTC) resumes at that instant, not an hour earlier: the legacy value is
+// converted to the cursor's UTC text.
+func TestFromLegacy_DSTFallBackHour(t *testing.T) {
+	e := newEnv(t)
+	table := e.table("CREATE TABLE %s (ts DateTime('Europe/Berlin'), id Int32, v String) " +
+		"ENGINE = MergeTree ORDER BY (ts, id)")
+
+	for i := 0; i < 36; i++ {
+		e.exec(fmt.Sprintf("INSERT INTO %s VALUES (toDateTime(%d, 'UTC'), %d, 'x')", table, 1792886400+300*i, i))
+	}
+
+	pos := opencdc.Position(`{"lastProcessedValue":"2026-10-25T02:15:00+01:00","latestSnapshotValue":null}`)
+
+	it, err := e.open(e.params(table), pos)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := ids(t, readN(t, it, 100))
+	if len(got) != 21 || got[0] != 15 || got[len(got)-1] != 35 {
+		t.Fatalf("read %v from a v0.1.0 position at row 15's instant, want 15..35 (inclusive resume)", got)
 	}
 }

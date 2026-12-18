@@ -30,6 +30,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -64,7 +65,11 @@ func TestUpgradePhase1_V010(t *testing.T) {
 
 	suffix := fmt.Sprint(time.Now().UnixNano())
 
-	read := func(table string, n int, between func()) ([]int, string) {
+	// read reads with the v0.1.0 source until done reports true, calling
+	// between once before the first read after every id in betweenAfter has
+	// been delivered. It fails after 60 records: v0.1.0 re-delivers some
+	// DateTime64 rows, and a case must still reach the state it names.
+	read := func(table string, done func(got []int, pos string) bool, betweenAfter []int, between func()) ([]int, string) {
 		it, err := New(context.Background(), "clickhouse", &Position{}, config.SourceConfig{
 			Config:         config.Config{URL: url, Table: table, KeyColumns: []string{"id"}},
 			OrderingColumn: "ts", Snapshot: true, BatchSize: 3,
@@ -77,14 +82,29 @@ func TestUpgradePhase1_V010(t *testing.T) {
 		var got []int
 		var pos string
 
-		for len(got) < n {
-			if len(got) == 5 && between != nil {
-				between()
+		seen := map[int]bool{}
+		called := between == nil
+
+		for !done(got, pos) {
+			if len(got) >= 60 {
+				t.Fatalf("v0.1.0 read %v from %s and did not reach the case's state (last position %s)", got, table, pos)
+			}
+
+			if !called {
+				all := true
+				for _, id := range betweenAfter {
+					all = all && seen[id]
+				}
+
+				if all {
+					between()
+					called = true
+				}
 			}
 
 			ok, err := it.HasNext(context.Background())
 			if err != nil || !ok {
-				t.Fatalf("v0.1.0 HasNext after %d records: %v, %v", len(got), ok, err)
+				t.Fatalf("v0.1.0 HasNext after %v: %v, %v", got, ok, err)
 			}
 
 			rec, err := it.Next(context.Background())
@@ -100,9 +120,14 @@ func TestUpgradePhase1_V010(t *testing.T) {
 			}
 
 			got, pos = append(got, row.ID), string(rec.Position)
+			seen[row.ID] = true
 		}
 
 		return got, pos
+	}
+
+	lastIs := func(id int) func([]int, string) bool {
+		return func(got []int, _ string) bool { return len(got) > 0 && got[len(got)-1] == id }
 	}
 
 	var cases []upgradeCase
@@ -110,15 +135,20 @@ func TestUpgradePhase1_V010(t *testing.T) {
 	// Each ordering type v0.1.0 users ran with: an integer, and the time
 	// types whose v0.1.0 positions hold a JSON-encoded Go time. ts is the
 	// logical value n; value renders it in the column's type.
+	// cdc: whether v0.1.0 can reach change capture on the type. It cannot on
+	// DateTime64 with sub-second values: it compares with the fraction cut
+	// off and re-reads the same row forever (it read 1 2 3 3 4 4 4 ... in
+	// phase 1), so only mid-snapshot DateTime64 positions exist.
 	types := []struct {
 		tag, typ string
 		value    func(n uint64) string
+		cdc      bool
 	}{
-		{"u64", "UInt64", func(n uint64) string { return fmt.Sprint(n) }},
-		{"dt", "DateTime('UTC')", func(n uint64) string { return fmt.Sprintf("toDateTime(%d, 'UTC')", 1796083200+n) }},
-		{"dtberlin", "DateTime('Europe/Berlin')", func(n uint64) string { return fmt.Sprintf("toDateTime(%d, 'Europe/Berlin')", 1796083200+n) }},
-		{"dt64", "DateTime64(3, 'UTC')", func(n uint64) string { return fmt.Sprintf("toDateTime64(%d.125, 3, 'UTC')", 1796083200+n) }},
-		{"date", "Date", func(n uint64) string { return fmt.Sprintf("toDate(%d)", 20000+n) }},
+		{"u64", "UInt64", func(n uint64) string { return fmt.Sprint(n) }, true},
+		{"dt", "DateTime('UTC')", func(n uint64) string { return fmt.Sprintf("toDateTime(%d, 'UTC')", 1796083200+n) }, true},
+		{"dtberlin", "DateTime('Europe/Berlin')", func(n uint64) string { return fmt.Sprintf("toDateTime(%d, 'Europe/Berlin')", 1796083200+n) }, true},
+		{"dt64", "DateTime64(3, 'UTC')", func(n uint64) string { return fmt.Sprintf("toDateTime64(%d.125, 3, 'UTC')", 1796083200+n) }, false},
+		{"date", "Date", func(n uint64) string { return fmt.Sprintf("toDate(%d)", 20000+n) }, true},
 	}
 
 	for _, ty := range types {
@@ -143,7 +173,8 @@ func TestUpgradePhase1_V010(t *testing.T) {
 			rows := []upgradeRow{{1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 4}, {6, 5}, {7, 6}, {8, 7}, {9, 8}, {10, 9}, {11, 10}}
 			insert(table, rows...)
 
-			delivered, pos := read(table, 4, nil)
+			// Stop right after id 4, the first of the two rows at ts=4.
+			delivered, pos := read(table, lastIs(4), nil, nil)
 
 			after := []upgradeRow{{12, 11}, {13, 12}} // written while the pipeline is stopped
 			insert(table, after...)
@@ -152,13 +183,20 @@ func TestUpgradePhase1_V010(t *testing.T) {
 		}
 
 		// Stopped during change capture, after the snapshot finished.
-		{
+		if ty.cdc {
 			table := create("CDC")
 			rows := []upgradeRow{{1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}}
 			insert(table, rows...)
 
 			cdc := []upgradeRow{{6, 6}, {7, 7}, {8, 8}} // written after the snapshot ended
-			delivered, pos := read(table, 7, func() { insert(table, cdc...) })
+			// Insert the CDC rows once the snapshot rows are delivered, and stop
+			// at id 7 in change capture: the position must have no snapshot end.
+			delivered, pos := read(table, func(got []int, pos string) bool {
+				return lastIs(7)(got, pos) && strings.Contains(pos, `"latestSnapshotValue":null`)
+			}, []int{1, 2, 3, 4, 5}, func() { insert(table, cdc...) })
+			if !strings.Contains(pos, `"latestSnapshotValue":null`) {
+				t.Fatalf("%s/cdc: the position %s is not in change capture", ty.tag, pos)
+			}
 
 			after := []upgradeRow{{9, 9}, {10, 10}}
 			insert(table, after...)

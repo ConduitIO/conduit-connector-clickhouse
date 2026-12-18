@@ -95,8 +95,10 @@ Positions written by earlier versions (`{"lastProcessedValue": ...}`) are read a
 in; it is converted to the column's own type, timezone and precision, so the resume starts at the same instant. A
 version 1 number above 2^53 had been through a float64, and a version 1 time that is not RFC 3339 was not written by
 v0.1.0: both are refused with `CLICKHOUSE_POSITION_UNSUPPORTED`; reset the position to read the table again.
-`make test-upgrade` checks the upgrade from v0.1.0 for `UInt64`, `DateTime` (UTC and Europe/Berlin), `DateTime64(3)`
-and `Date` ordering columns, with positions taken mid-snapshot and during change capture.
+`make test-upgrade` checks the upgrade from v0.1.0 with positions v0.1.0 itself wrote: for `UInt64`, `DateTime`
+(UTC and Europe/Berlin) and `Date` ordering columns mid-snapshot and during change capture, and for `DateTime64(3)`
+mid-snapshot only. v0.1.0 never reaches change capture on a `DateTime64` column with sub-second values: it compares
+without the fraction and re-reads the same row forever.
 
 Downgrading is not supported. v0.1.1's source cannot open on any server. v0.1.0 reads a version 2 position as an empty one and
 starts over: with `snapshot: true` it reads the whole table again (duplicates), with `snapshot: false` it starts at the

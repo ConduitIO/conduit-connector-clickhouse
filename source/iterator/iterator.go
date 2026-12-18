@@ -31,6 +31,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -445,13 +446,37 @@ func (iter *Iterator) legacyOrdering(ctx context.Context, v any) (string, error)
 
 	var out string
 
-	q := fmt.Sprintf("SELECT toString(CAST(parseDateTime64BestEffort(%s, 9, 'UTC') AS %s))",
-		quote(t.UTC().Format(time.RFC3339Nano)), iter.orderingType)
+	// iter.orderingType is the cursor's UTC type (cursorType), so the text is
+	// the UTC wall clock, which names one instant even in the hour clocks go
+	// back. Parsing at the column's own precision keeps dates after 2262,
+	// which do not fit DateTime64(9), readable.
+	q := fmt.Sprintf("SELECT toString(CAST(parseDateTime64BestEffort(%s, %d, 'UTC') AS %s))",
+		quote(t.UTC().Format(time.RFC3339Nano)), timePrecision(iter.orderingType), iter.orderingType)
 	if err := iter.db.QueryRowxContext(ctx, q).Scan(&out); err != nil {
 		return "", legacyTimeError(s, iter.orderingType, err)
 	}
 
 	return out, nil
+}
+
+// timePrecision is the sub-second precision of a DateTime (0) or
+// DateTime64(p, ...) type.
+func timePrecision(t string) int {
+	if baseType(t) != "DateTime64" {
+		return 0
+	}
+
+	p := strings.TrimPrefix(t, "DateTime64(")
+	if i := strings.IndexAny(p, ",)"); i >= 0 {
+		p = p[:i]
+	}
+
+	n, err := strconv.Atoi(strings.TrimSpace(p))
+	if err != nil {
+		return 9
+	}
+
+	return n
 }
 
 // baseType is the type name without its parameters: DateTime64(3, 'UTC') is
