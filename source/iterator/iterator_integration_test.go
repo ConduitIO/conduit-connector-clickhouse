@@ -576,3 +576,73 @@ func TestSourceExternalState_HashSpecMismatch(t *testing.T) {
 		}
 	})
 }
+
+// The hour clocks go back in Europe/Berlin (2026-10-25, 01:00 to 02:00 UTC)
+// shows 02:00 to 02:59 twice. A cursor stored as local wall-clock text named
+// the earlier instant, so the source went back an hour on every poll and
+// re-read that hour forever once it held more rows than one batch. Rows every
+// 5 minutes from 00:00 UTC put 12 rows in the repeated hour; the batch is 2.
+func TestSourceResume_DSTFallBackHour(t *testing.T) {
+	const rows = 36
+
+	for _, tc := range []struct {
+		name, ddl string
+		params    func(e *env, table string) Params
+	}{
+		{"ordering column",
+			"CREATE TABLE %s (ts DateTime('Europe/Berlin'), id Int32, v String) ENGINE = MergeTree ORDER BY (ts, id)",
+			func(e *env, table string) Params { return e.params(table) }},
+		{"key column",
+			"CREATE TABLE %s (g UInt8, ts DateTime64(3, 'Europe/Berlin'), id Int32, v String) " +
+				"ENGINE = MergeTree ORDER BY (g, ts)",
+			func(e *env, table string) Params {
+				p := e.params(table)
+				p.OrderingColumn, p.KeyColumns = "g", []string{"ts"}
+
+				return p
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			table := e.table(tc.ddl)
+
+			for i := 0; i < rows; i++ {
+				ts := 1792886400 + 300*i // 2026-10-25T00:00:00Z + 5 minutes each
+				if tc.name == "ordering column" {
+					e.exec(fmt.Sprintf("INSERT INTO %s VALUES (toDateTime(%d, 'UTC'), %d, 'x')", table, ts, i))
+				} else {
+					e.exec(fmt.Sprintf("INSERT INTO %s VALUES (1, toDateTime64(%d, 3, 'UTC'), %d, 'x')", table, ts, i))
+				}
+			}
+
+			it, err := e.open(tc.params(e, table), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			recs := readN(t, it, 3*rows) // a looping cursor reads past rows
+			got := ids(t, recs)
+
+			for i, id := range got {
+				if i >= rows || id != i {
+					t.Fatalf("read %v: want 0..%d once, in order (the cursor went back in the repeated hour)", got, rows-1)
+				}
+			}
+
+			if len(got) != rows {
+				t.Fatalf("read %d rows, want %d", len(got), rows)
+			}
+
+			// Resume from a row in the second 02:xx hour (row 15 is 01:15 UTC).
+			it2, err := e.open(tc.params(e, table), recs[15].Position)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			after := ids(t, readN(t, it2, 3*rows))
+			if len(after) != rows-16 || after[0] != 16 || after[len(after)-1] != rows-1 {
+				t.Fatalf("resumed after row 15 and read %v, want 16..%d", after, rows-1)
+			}
+		})
+	}
+}
