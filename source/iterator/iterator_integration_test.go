@@ -648,7 +648,7 @@ func TestSourceResume_DSTFallBackHour(t *testing.T) {
 }
 
 // A version 1 position on a time-typed ordering column holds a JSON-encoded Go
-// time. It resumes from that instant, in the column's timezone; a string that
+// time. It resumes from that instant; a string that
 // is not such a time is refused with a code instead of guessed at.
 func TestFromLegacy_TimeOrdering(t *testing.T) {
 	e := newEnv(t)
@@ -699,5 +699,28 @@ func TestFromLegacy_DSTFallBackHour(t *testing.T) {
 	got := ids(t, readN(t, it, 100))
 	if len(got) != 21 || got[0] != 15 || got[len(got)-1] != 35 {
 		t.Fatalf("read %v from a v0.1.0 position at row 15's instant, want 15..35 (inclusive resume)", got)
+	}
+}
+
+// A failure of the conversion query (a dropped connection, a timeout, a
+// server restart) is retryable: it must not carry the "reset the position"
+// fix of an unconvertible position, which with snapshot: false skips rows.
+func TestFromLegacy_ConversionFailureIsRetryable(t *testing.T) {
+	db, err := sqlx.Open("clickhouse", test.URL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_ = db.Close() // every query now fails, as on a dropped connection
+
+	iter := &Iterator{db: db, orderingType: "DateTime('UTC')"}
+
+	_, err = iter.legacyOrdering(context.Background(), "2026-10-25T02:15:00+01:00")
+	if codes.Of(err) != codes.PositionConversionFailed {
+		t.Fatalf("got %v, want %s", err, codes.PositionConversionFailed)
+	}
+
+	if strings.Contains(err.Error(), "reset the pipeline's position") || strings.Contains(err.Error(), "02:15") {
+		t.Fatalf("error %q: a retryable failure must not suggest a reset, nor echo the value", err)
 	}
 }

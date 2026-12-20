@@ -417,8 +417,8 @@ func (iter *Iterator) fromLegacy(ctx context.Context) error {
 // date_time_input_format. Such a value is converted to the column's own
 // toString text: a Date takes the calendar date as written (v0.1.0 read it as
 // midnight in its own offset); a DateTime or DateTime64 is converted by the
-// server, so the instant is kept exactly and rendered in the column's
-// timezone and precision.
+// server, so the instant is kept exactly and rendered as the UTC wall
+// clock at the column's precision (cursorType).
 func (iter *Iterator) legacyOrdering(ctx context.Context, v any) (string, error) {
 	text, err := legacyText(v)
 	if err != nil {
@@ -437,7 +437,7 @@ func (iter *Iterator) legacyOrdering(ctx context.Context, v any) (string, error)
 		// Not a JSON-encoded Go time: v0.1.0 did not write it, so it is not
 		// guessed at.
 		// guard: legacy-time-unparsed tests=TestFromLegacy_TimeOrdering
-		return "", legacyTimeError(s, iter.orderingType, perr)
+		return "", legacyTimeError(iter.orderingType, perr)
 	}
 
 	if base == "Date" || base == "Date32" {
@@ -452,8 +452,17 @@ func (iter *Iterator) legacyOrdering(ctx context.Context, v any) (string, error)
 	// which do not fit DateTime64(9), readable.
 	q := fmt.Sprintf("SELECT toString(CAST(parseDateTime64BestEffort(%s, %d, 'UTC') AS %s))",
 		quote(t.UTC().Format(time.RFC3339Nano)), timePrecision(iter.orderingType), iter.orderingType)
+	// A failure here is the server or the connection, not the position: the
+	// server clamps out-of-range values rather than refusing them. Report it
+	// as retryable, never with the "reset the position" fix, which with
+	// snapshot: false would skip rows.
+	// guard: legacy-conversion-retryable tests=TestFromLegacy_ConversionFailureIsRetryable
 	if err := iter.db.QueryRowxContext(ctx, q).Scan(&out); err != nil {
-		return "", legacyTimeError(s, iter.orderingType, err)
+		return "", &codes.Error{
+			Code: codes.PositionConversionFailed, Param: paramPosition, Err: err,
+			Msg: fmt.Sprintf("could not convert the version 1 position to %s on the server", iter.orderingType),
+			Fix: "retry: the position is valid and unchanged; do not reset it (with snapshot: false a reset skips rows)",
+		}
 	}
 
 	return out, nil
@@ -498,10 +507,12 @@ func isTimeType(base string) bool {
 	return false
 }
 
-func legacyTimeError(s, typ string, err error) error {
+// legacyTimeError refuses a version 1 value that is not an RFC 3339 time.
+// The message names no value: a position holds record data.
+func legacyTimeError(typ string, err error) error {
 	return &codes.Error{
-		Code: codes.PositionUnsupported, Param: paramPosition,
-		Msg: fmt.Sprintf("the version 1 position holds %q, which cannot be converted to the ordering column type %s: %v", s, typ, err), //nolint:lll // message text
+		Code: codes.PositionUnsupported, Param: paramPosition, Err: err,
+		Msg: fmt.Sprintf("the version 1 position's value is not an RFC 3339 time and cannot be converted to %s", typ),
 		Fix: "reset the pipeline's position (snapshot: true re-reads the table)",
 	}
 }

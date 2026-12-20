@@ -92,9 +92,11 @@ and the position must be reset. Nothing is a JSON number, so `UInt64` and
 Positions written by earlier versions (`{"lastProcessedValue": ...}`) are read and resumed with the ordering value
 **inclusive**: rows that tie with the last value are read again (at-least-once) instead of skipped. On a `Date`,
 `DateTime` or `DateTime64` ordering column, v0.1.0 stored the value as an RFC 3339 time with the offset it was read
-in; it is converted to the column's own type, timezone and precision, so the resume starts at the same instant. A
+in; it is converted to the same instant in UTC, at the column's precision, so the resume starts at the same instant. A
 version 1 number above 2^53 had been through a float64, and a version 1 time that is not RFC 3339 was not written by
-v0.1.0: both are refused with `CLICKHOUSE_POSITION_UNSUPPORTED`; reset the position to read the table again.
+v0.1.0: both are refused with `CLICKHOUSE_POSITION_UNSUPPORTED`; reset the position to read the table again. If the
+conversion itself fails on the server or the connection, Open fails with `CLICKHOUSE_POSITION_CONVERSION_FAILED`: retry,
+and do not reset the position (with `snapshot: false` a reset skips rows).
 `make test-upgrade` checks the upgrade from v0.1.0 with positions v0.1.0 itself wrote: for `UInt64`, `DateTime`
 (UTC and Europe/Berlin) and `Date` ordering columns mid-snapshot and during change capture, and for `DateTime64(3)`
 mid-snapshot only. v0.1.0 never reaches change capture on a `DateTime64` column with sub-second values: it compares
