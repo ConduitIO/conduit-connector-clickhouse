@@ -671,9 +671,13 @@ func TestFromLegacy_TimeOrdering(t *testing.T) {
 		t.Fatalf("read %s from a version 1 position at id 2's instant, want [2 3]", got)
 	}
 
-	_, err = e.open(e.params(table), opencdc.Position(`{"lastProcessedValue":"yesterday"}`))
+	_, err = e.open(e.params(table), opencdc.Position(`{"lastProcessedValue":"secret-2026-ab"}`))
 	if codes.Of(err) != codes.PositionUnsupported {
 		t.Fatalf("version 1 time that is not RFC 3339: %v, want %s", err, codes.PositionUnsupported)
+	}
+
+	if strings.Contains(err.Error(), "secret-2026-ab") {
+		t.Fatalf("the error quotes the position's value: %v", err)
 	}
 }
 

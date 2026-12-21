@@ -437,7 +437,8 @@ func (iter *Iterator) legacyOrdering(ctx context.Context, v any) (string, error)
 		// Not a JSON-encoded Go time: v0.1.0 did not write it, so it is not
 		// guessed at.
 		// guard: legacy-time-unparsed tests=TestFromLegacy_TimeOrdering
-		return "", legacyTimeError(iter.orderingType, perr)
+		// time.Parse's error quotes its input, which is record data: it is dropped.
+		return "", legacyTimeError(iter.orderingType)
 	}
 
 	if base == "Date" || base == "Date32" {
@@ -508,10 +509,11 @@ func isTimeType(base string) bool {
 }
 
 // legacyTimeError refuses a version 1 value that is not an RFC 3339 time.
-// The message names no value: a position holds record data.
-func legacyTimeError(typ string, err error) error {
+// The message names no value and wraps no cause: a position holds record data, and
+// the error time.Parse returns quotes its input.
+func legacyTimeError(typ string) error {
 	return &codes.Error{
-		Code: codes.PositionUnsupported, Param: paramPosition, Err: err,
+		Code: codes.PositionUnsupported, Param: paramPosition,
 		Msg: fmt.Sprintf("the version 1 position's value is not an RFC 3339 time and cannot be converted to %s", typ),
 		Fix: "reset the pipeline's position (snapshot: true re-reads the table)",
 	}
