@@ -133,7 +133,7 @@ func New(ctx context.Context, driverName string, pos *Position, p Params) (*Iter
 		iterator.rewindEvery = defaultRewindCheckInterval
 	}
 
-	db, err := sqlx.Open(driverName, p.URL)
+	db, err := openDB(driverName, p.URL)
 	if err != nil {
 		return nil, fmt.Errorf("open db connection: %w", err)
 	}
