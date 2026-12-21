@@ -96,7 +96,7 @@ func TestLegacyText(t *testing.T) {
 // A version 1 time that is not RFC 3339 is refused without quoting it: a position holds
 // record data, and the error time.Parse returns repeats its input.
 func TestLegacyOrdering_UnparsedTimeNamesNoValue(t *testing.T) {
-	iter := &Iterator{orderingType: "DateTime('UTC')"}
+	iter := &Iterator{orderingType: "DateTime64(3, 'UTC')"}
 
 	for _, value := range []string{"secret-2026-ab", "yesterday", "2026-13-45T99:00:00Z"} {
 		_, err := iter.legacyOrdering(context.Background(), value)
