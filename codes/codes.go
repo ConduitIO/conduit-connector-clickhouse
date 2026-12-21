@@ -75,6 +75,13 @@ const PositionMismatch = "CLICKHOUSE_POSITION_MISMATCH"
 // PositionUnsupported: the position cannot be read back exactly.
 const PositionUnsupported = "CLICKHOUSE_POSITION_UNSUPPORTED"
 
+// PositionConversionFailed: converting a version 1 position failed on the
+// server or the connection (a timeout, a dropped connection, a restart). The
+// position is valid and unchanged; the error is retryable. It is distinct
+// from PositionUnsupported: resetting the position here would skip rows with
+// snapshot: false.
+const PositionConversionFailed = "CLICKHOUSE_POSITION_CONVERSION_FAILED"
+
 // ColumnMissing: a record lacks a column the table needs; ClickHouse would
 // store the type's zero value (0, "", 1970-01-01) in its place.
 const ColumnMissing = "CLICKHOUSE_COLUMN_MISSING"

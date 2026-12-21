@@ -15,6 +15,8 @@
 package iterator
 
 import (
+	"context"
+	"strings"
 	"testing"
 
 	"github.com/conduitio-labs/conduit-connector-clickhouse/codes"
@@ -87,6 +89,23 @@ func TestLegacyText(t *testing.T) {
 		got, err := legacyText(tt.in)
 		if codes.Of(err) != tt.code || got != tt.want {
 			t.Errorf("legacyText(%v) = %q, %v; want %q, code %q", tt.in, got, err, tt.want, tt.code)
+		}
+	}
+}
+
+// A version 1 time that is not RFC 3339 is refused without quoting it: a position holds
+// record data, and the error time.Parse returns repeats its input.
+func TestLegacyOrdering_UnparsedTimeNamesNoValue(t *testing.T) {
+	iter := &Iterator{orderingType: "DateTime64(3, 'UTC')"}
+
+	for _, value := range []string{"secret-2026-ab", "yesterday", "2026-13-45T99:00:00Z"} {
+		_, err := iter.legacyOrdering(context.Background(), value)
+		if codes.Of(err) != codes.PositionUnsupported {
+			t.Fatalf("%q: got %v, want %s", value, err, codes.PositionUnsupported)
+		}
+
+		if strings.Contains(err.Error(), value) {
+			t.Fatalf("the error quotes the position's value %q: %v", value, err)
 		}
 	}
 }

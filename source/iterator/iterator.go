@@ -31,6 +31,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -339,7 +340,7 @@ func (iter *Iterator) initialPosition(ctx context.Context, snapshot bool) error 
 	pos := iter.position
 
 	if pos.legacy() {
-		return iter.fromLegacy()
+		return iter.fromLegacy(ctx)
 	}
 
 	if pos.Cursor != nil || pos.SnapshotEnd != nil {
@@ -382,20 +383,21 @@ func (iter *Iterator) checkCursor(cs ...*Cursor) error {
 // ordering value only, and resumed strictly after it, so rows tying with it
 // were skipped. The converted cursor is read inclusively: rows tying with
 // the last value are read again (at-least-once), never skipped.
-func (iter *Iterator) fromLegacy() error {
+func (iter *Iterator) fromLegacy(ctx context.Context) error {
 	pos := iter.position
 
 	if pos.LastProcessedValue != nil {
-		text, err := legacyText(pos.LastProcessedValue)
+		text, err := iter.legacyOrdering(ctx, pos.LastProcessedValue)
 		if err != nil {
 			return err
 		}
 
+		// guard: legacy-inclusive tests=TestSourceResume_LegacyPosition|TestUpgrade_FromV010
 		pos.Cursor = &Cursor{Ordering: Typed{Type: iter.orderingType, Value: text}, inclusive: true}
 	}
 
 	if pos.LatestSnapshotValue != nil {
-		text, err := legacyText(pos.LatestSnapshotValue)
+		text, err := iter.legacyOrdering(ctx, pos.LatestSnapshotValue)
 		if err != nil {
 			return err
 		}
@@ -406,6 +408,115 @@ func (iter *Iterator) fromLegacy() error {
 	pos.LastProcessedValue, pos.LatestSnapshotValue = nil, nil
 
 	return nil
+}
+
+// legacyOrdering renders a version 1 ordering value as the text the cursor
+// CASTs back to the ordering column's type. v0.1.0 stored a Date, DateTime or
+// DateTime64 value as a JSON-encoded Go time (RFC 3339, with the offset it was
+// read in), which CAST does not parse under the default
+// date_time_input_format. Such a value is converted to the column's own
+// toString text: a Date takes the calendar date as written (v0.1.0 read it as
+// midnight in its own offset); a DateTime or DateTime64 is converted by the
+// server, so the instant is kept exactly and rendered as the UTC wall
+// clock at the column's precision (cursorType).
+func (iter *Iterator) legacyOrdering(ctx context.Context, v any) (string, error) {
+	text, err := legacyText(v)
+	if err != nil {
+		return "", err
+	}
+
+	s, isString := v.(string)
+	base := baseType(iter.orderingType)
+
+	if !isString || !isTimeType(base) {
+		return text, nil
+	}
+
+	t, perr := time.Parse(time.RFC3339Nano, s)
+	if perr != nil {
+		// Not a JSON-encoded Go time: v0.1.0 did not write it, so it is not
+		// guessed at.
+		// guard: legacy-time-unparsed tests=TestFromLegacy_TimeOrdering
+		// time.Parse's error quotes its input, which is record data: it is dropped.
+		return "", legacyTimeError(iter.orderingType)
+	}
+
+	if base == "Date" || base == "Date32" {
+		return t.Format(time.DateOnly), nil
+	}
+
+	var out string
+
+	// iter.orderingType is the cursor's UTC type (cursorType), so the text is
+	// the UTC wall clock, which names one instant even in the hour clocks go
+	// back. Parsing at the column's own precision keeps dates after 2262,
+	// which do not fit DateTime64(9), readable.
+	q := fmt.Sprintf("SELECT toString(CAST(parseDateTime64BestEffort(%s, %d, 'UTC') AS %s))",
+		quote(t.UTC().Format(time.RFC3339Nano)), timePrecision(iter.orderingType), iter.orderingType)
+	// A failure here is the server or the connection, not the position: the
+	// server clamps out-of-range values rather than refusing them. Report it
+	// as retryable, never with the "reset the position" fix, which with
+	// snapshot: false would skip rows.
+	// guard: legacy-conversion-retryable tests=TestFromLegacy_ConversionFailureIsRetryable
+	if err := iter.db.QueryRowxContext(ctx, q).Scan(&out); err != nil {
+		return "", &codes.Error{
+			Code: codes.PositionConversionFailed, Param: paramPosition, Err: err,
+			Msg: fmt.Sprintf("could not convert the version 1 position to %s on the server", iter.orderingType),
+			Fix: "retry: the position is valid and unchanged; do not reset it (with snapshot: false a reset skips rows)",
+		}
+	}
+
+	return out, nil
+}
+
+// timePrecision is the sub-second precision of a DateTime (0) or
+// DateTime64(p, ...) type.
+func timePrecision(t string) int {
+	if baseType(t) != "DateTime64" {
+		return 0
+	}
+
+	p := strings.TrimPrefix(t, "DateTime64(")
+	if i := strings.IndexAny(p, ",)"); i >= 0 {
+		p = p[:i]
+	}
+
+	n, err := strconv.Atoi(strings.TrimSpace(p))
+	if err != nil {
+		return 9
+	}
+
+	return n
+}
+
+// baseType is the type name without its parameters: DateTime64(3, 'UTC') is
+// DateTime64.
+func baseType(t string) string {
+	if i := strings.IndexByte(t, '('); i >= 0 {
+		return t[:i]
+	}
+
+	return t
+}
+
+func isTimeType(base string) bool {
+	switch base {
+	case "Date", "Date32", "DateTime", "DateTime64":
+		return true
+	}
+
+	return false
+}
+
+// legacyTimeError refuses a version 1 value that is not an RFC 3339 time.
+// The message names no value and wraps no cause: a position holds record data, and
+// the error time.Parse returns quotes its input.
+func legacyTimeError(typ string) error {
+	return &codes.Error{
+		Code: codes.PositionUnsupported, Param: paramPosition,
+		Msg: fmt.Sprintf("the version 1 position's value is not an RFC 3339 time and cannot be converted to %s", typ),
+		Fix: "reset the pipeline's position (snapshot: true re-reads the table)",
+	}
 }
 
 // HasNext returns a bool indicating whether the iterator has the next record to return or not.
