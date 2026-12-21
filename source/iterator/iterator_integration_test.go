@@ -57,11 +57,11 @@ func (e *env) table(ddl string) string {
 	_, _ = rand.Read(b)
 	name := "CONDUIT_SRC_IT_" + hex.EncodeToString(b)
 
-	if _, err := e.db.Exec(fmt.Sprintf(ddl, name)); err != nil {
+	if _, err := e.db.ExecContext(context.Background(), fmt.Sprintf(ddl, name)); err != nil {
 		e.t.Fatalf("create table: %v", err)
 	}
 
-	e.t.Cleanup(func() { _, _ = e.db.Exec("DROP TABLE IF EXISTS " + name + " SYNC") })
+	e.t.Cleanup(func() { _, _ = e.db.ExecContext(context.Background(), "DROP TABLE IF EXISTS "+name+" SYNC") })
 
 	return name
 }
@@ -69,7 +69,7 @@ func (e *env) table(ddl string) string {
 func (e *env) exec(query string, args ...any) {
 	e.t.Helper()
 
-	if _, err := e.db.Exec(query, args...); err != nil {
+	if _, err := e.db.ExecContext(context.Background(), query, args...); err != nil {
 		e.t.Fatalf("%s: %v", query, err)
 	}
 }

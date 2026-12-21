@@ -835,7 +835,6 @@ func (iter *Iterator) loadRows(ctx context.Context) error {
 func (iter *Iterator) maxCursor(ctx context.Context) (*Cursor, error) {
 	query := fmt.Sprintf("SELECT %s FROM %s ORDER BY %s LIMIT 1", iter.helperSelect(), iter.table, iter.orderBy(true))
 
-	//nolint:sqlclosecheck // false positive, see: https://github.com/ryanrolds/sqlclosecheck/issues/35
 	rows, err := iter.db.QueryxContext(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("execute %q: %w", query, err)
@@ -911,7 +910,6 @@ func (iter *Iterator) populateKeyColumns(ctx context.Context, database string) e
 		return nil
 	}
 
-	//nolint:sqlclosecheck // false positive, see: https://github.com/ryanrolds/sqlclosecheck/issues/35
 	rows, err := iter.db.QueryxContext(ctx,
 		"SELECT name FROM system.columns WHERE database = if(? = '', currentDatabase(), ?) AND table = ? "+
 			"AND is_in_primary_key = 1 ORDER BY position", database, database, iter.table)

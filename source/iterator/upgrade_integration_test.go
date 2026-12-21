@@ -15,6 +15,7 @@
 package iterator
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"slices"
@@ -74,7 +75,7 @@ func TestUpgrade_FromV010(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.Name, func(t *testing.T) {
 			e := newEnv(t)
-			t.Cleanup(func() { _, _ = e.db.Exec("DROP TABLE IF EXISTS " + c.Table + " SYNC") })
+			t.Cleanup(func() { _, _ = e.db.ExecContext(context.Background(), "DROP TABLE IF EXISTS "+c.Table+" SYNC") })
 
 			tsOf := map[int]uint64{}
 			for _, r := range c.Rows {
