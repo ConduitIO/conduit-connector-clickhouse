@@ -150,11 +150,11 @@ func parseScalar(s, name, args string) (*chType, bool) {
 		}
 
 		t.length = n
-	case "Date": //nolint:goconst // type names
+	case "Date":
 		t.kind = kindDate
-	case "Date32": //nolint:goconst // type names
+	case "Date32":
 		t.kind = kindDate32
-	case "DateTime": //nolint:goconst // type names
+	case "DateTime":
 		t.kind = kindDateTime
 		t.location = unquote(strings.TrimSpace(args))
 	case "DateTime64":
