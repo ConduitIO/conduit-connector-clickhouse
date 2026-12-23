@@ -162,7 +162,10 @@ func TestDestinationChaos_KillMinus9(t *testing.T) {
 				//nolint:gosec // test: the kill instant needs no secure randomness
 				case <-time.After(time.Duration(300+rand.IntN(400)) * time.Millisecond):
 					_ = cmd.Process.Signal(syscall.SIGKILL)
-					<-done
+					// A non-nil exit error is the expected outcome of the kill.
+					if err := <-done; err == nil {
+						t.Logf("helper exited cleanly before SIGKILL landed")
+					}
 					kills++
 				}
 			}

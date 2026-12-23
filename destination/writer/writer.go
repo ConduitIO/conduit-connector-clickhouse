@@ -212,7 +212,7 @@ func (w *Writer) Mode() Mode { return w.mode }
 // family write to local disk.
 func durableEngine(engine string) bool {
 	switch engine {
-	case "Log", "TinyLog", "StripeLog": //nolint:goconst // engine names
+	case "Log", "TinyLog", "StripeLog":
 		return true
 	default:
 		return strings.HasSuffix(engine, "MergeTree")
